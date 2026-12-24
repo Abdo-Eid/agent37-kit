@@ -1,0 +1,21 @@
+{
+  "name": "agent37-kit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Reference code and guides for agents that work inside Agent37 instances, with a Mastra adapter and examples. Not a package: copy what you need.",
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=22.18.0" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.examples.json",
+    "test": "npm run build && node --test test/*.unit.test.mjs",
+    "test:live": "npm run build && node --test --test-concurrency=1 test/*.live.test.mjs"
+  },
+  "devDependencies": {
+    "@mastra/core": "1.91.0",
+    "@types/node": "^22.20.5",
+    "typescript": "~5.9.3",
+    "zod": "^4.1.12"
+  }
+}

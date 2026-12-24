@@ -1,0 +1,218 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import https from 'node:https';
+import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { Agent37Api, Agent37Instance, BLOCKED_PORTS, maskSecret } from '../dist/index.js';
+import { RETRY_WAITS_MS } from '../dist/client/api.js';
+import {
+  ensureProcessScript as ensureProcess, installBootHookScript as installBootHook, listFilesScript, listProcessesScript,
+  parseFileList, parseProcessList, processLogsScript as processLogs, processStatusScript as processStatus,
+  startProcessScript as startProcess, stopProcessScript as stopProcess,
+} from '../dist/scripts.js';
+import { gzipSync } from 'node:zlib';
+import { EDIT_SCRIPT } from '../dist/client/edit-script.js';
+import { control, exec, id, mock, output } from './mock.mjs';
+
+const apiKey = 'unit-test-only';
+const instance = options => new Agent37Instance({ api: new Agent37Api(apiKey), id, ...options });
+
+test('retries try_again for about a minute in all', () => {
+  const total = RETRY_WAITS_MS.reduce((a, b) => a + b, 0);
+  assert.ok(total >= 55_000 && total <= 65_000, `retry window ${total} ms`);
+});
+
+test('never makes a URL for the browser terminal or the platform ports, before any request', async t => {
+  const calls = mock(t);
+  const api = new Agent37Api(apiKey);
+  assert.deepEqual([...BLOCKED_PORTS].sort(), [22022, 22023, 7681]);
+  for (const port of [7681, 22022, 22023, 0, 70000]) {
+    await assert.rejects(api.signedUrl(id, port, 3600, true), { code: 'INVALID_ARGUMENT' });
+    await assert.rejects(api.publicPort(id, port), { code: 'INVALID_ARGUMENT' });
+    await assert.rejects(instance().url(port), { code: 'INVALID_ARGUMENT' });
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('exec throws on truncated output unless the caller allows it', async t => {
+  mock(t, { ...output, stdout: 'x', truncated: true }, { ...output, stdout: 'x', truncated: true });
+  const api = new Agent37Api(apiKey);
+  await assert.rejects(api.exec(id, 'yes'), { code: 'OUTPUT_TRUNCATED' });
+  assert.equal((await api.exec(id, 'yes', { allowTruncated: true })).truncated, true);
+});
+
+// The edit script runs on the instance with plain Node; here it runs locally.
+function edit(path, edits) {
+  return spawnSync(process.execPath, ['-e', EDIT_SCRIPT, path], { input: JSON.stringify(edits), encoding: 'utf8' });
+}
+
+test('edit script applies all edits against the original text, or none', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'edit-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'a.js');
+  writeFileSync(file, 'const a = 1;\nconst b = 2;\n// $& stays literal\n');
+
+  let run = edit(file, [{ oldText: 'a = 1', newText: 'a = "$&"' }, { oldText: 'b = 2', newText: 'b = 3' }]);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(readFileSync(file, 'utf8'), 'const a = "$&";\nconst b = 3;\n// $& stays literal\n');
+
+  const before = readFileSync(file, 'utf8');
+  for (const [edits, reason] of [
+    [[{ oldText: 'missing', newText: '' }], /not found/],
+    [[{ oldText: 'const', newText: 'let' }], /more than once/],
+    [[{ oldText: '', newText: 'x' }], /empty/],
+    [[{ oldText: 'const a', newText: 'x' }, { oldText: 'a = "', newText: 'y' }], /overlaps/],
+    [[{ oldText: 'b = 3', newText: 'b = 4' }, { oldText: 'missing', newText: '' }], /Edit 2 of 2/],
+  ]) {
+    run = edit(file, edits);
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, reason);
+    assert.match(run.stderr, /Nothing was changed\.$/);
+    assert.equal(readFileSync(file, 'utf8'), before);
+  }
+  assert.match(edit(join(dir, 'nope.js'), [{ oldText: 'a', newText: 'b' }]).stderr, /does not exist/);
+  assert.match(edit(dir, [{ oldText: 'a', newText: 'b' }]).stderr, /folder/);
+  writeFileSync(join(dir, 'image.png'), Buffer.from([0x89, 0x50, 0xff, 0xfe]));
+  assert.match(edit(join(dir, 'image.png'), [{ oldText: 'P', newText: 'Q' }]).stderr, /not a text file/);
+  assert.deepEqual(readdirSync(dir).sort(), ['a.js', 'image.png'], 'no temporary files left behind');
+});
+
+test('edit script keeps the mode and edits through a symlink', { skip: process.platform === 'win32' }, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'edit-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'run.sh');
+  writeFileSync(file, '#!/bin/sh\necho one\n', { mode: 0o755 });
+  execFileSync('ln', ['-s', 'run.sh', join(dir, 'link.sh')]);
+  assert.equal(edit(join(dir, 'link.sh'), [{ oldText: 'one', newText: 'two' }]).status, 0);
+  assert.equal(execFileSync(file, { encoding: 'utf8' }), 'two\n');
+  assert.equal(execFileSync('readlink', [join(dir, 'link.sh')], { encoding: 'utf8' }).trim(), 'run.sh');
+});
+
+test('every process script is valid shell, and the boot hook restarts only processes marked for it', () => {
+  const scripts = [
+    startProcess('web', 'npm run dev -- --host 0.0.0.0', { cwd: "/home/node/my 'app'", port: 5173, restartOnBoot: true, stripPlatformEnv: true }),
+    startProcess('build', 'npm run build', { cwd: '/home/node/project' }, '/var/state'),
+    stopProcess('web'), processStatus('web'), processLogs('web', 20), ensureProcess('web'), installBootHook(),
+  ];
+  for (const script of scripts) {
+    const check = spawnSync('sh', ['-n'], { input: script, encoding: 'utf8' });
+    assert.equal(check.status, 0, check.stderr);
+  }
+  const restart = Buffer.from(installBootHook().match(/printf %s '([A-Za-z0-9+/=]+)'/)[1], 'base64').toString();
+  assert.match(restart, /"\$D"\/\*\.boot/);
+  assert.equal(spawnSync('sh', ['-n'], { input: restart }).status, 0);
+  assert.match(scripts[0], /^: > "\$D\/\$N\.boot"$/m, 'boot mark when asked');
+  assert.doesNotMatch(scripts[1], /^: > "\$D\/\$N\.boot"$/m, 'no boot mark unless asked');
+  for (const bad of ['../x', 'Web', '', 'a b']) assert.throws(() => startProcess(bad, 'true', { cwd: '/' }), bad);
+  assert.throws(() => installBootHook('../etc'));
+});
+
+test('masks a link secret in the hostname or the token, or hides a link of an unknown shape', () => {
+  assert.equal(maskSecret(`https://${id}-5173-abcdef123.agent37.app/`), `https://${id}-5173-••••••••.agent37.app/`);
+  assert.equal(maskSecret(`https://${id}-5173.agent37.app/?a37_token=abc&x=1`), `https://${id}-5173.agent37.app/?a37_token=••••••••&x=1`);
+  assert.equal(maskSecret('https://example.com'), '(hidden)');
+});
+
+test('an instance resolves paths against its working directory and runs commands there', async t => {
+  const calls = mock(t, { ...output, stdout: 'hi' }, output);
+  const box = instance({ workingDirectory: '/home/node/site' });
+  assert.equal(box.resolve('css/a.css'), '/home/node/site/css/a.css');
+  assert.equal(box.resolve('/etc/hosts'), '/etc/hosts', 'the base library does not confine paths');
+  assert.equal((await box.exec('echo hi')).stdout, 'hi');
+  assert.equal(calls[0].url, exec);
+  // `cd` on its own line, so every part of `a & b` runs in the folder.
+  assert.equal(calls[0].body.command, "cd '/home/node/site' || exit 1\necho hi");
+  await box.exec('ls', { cwd: 'sub', timeoutSeconds: 30 });
+  assert.equal(calls[1].body.command, "cd '/home/node/site/sub' || exit 1\nexec timeout -k 5 30 sh -c 'ls'");
+  assert.throws(() => box.exec('true', { timeoutSeconds: 0 }), { code: 'INVALID_ARGUMENT' });
+});
+
+test('allowPorts limits links to a list or a check, before any request', async t => {
+  const calls = mock(t);
+  await assert.rejects(instance({ allowPorts: [5173] }).url(8080), /not allowed/);
+  await assert.rejects(instance({ allowPorts: async port => port === 5173 }).url(9119), /not allowed/);
+  await assert.rejects(instance({ allowPorts: [5173] }).publicUrl(3737), /not allowed/);
+  assert.equal(calls.length, 0);
+});
+
+test('an instance starts itself when stopped, then runs the command once', async t => {
+  const calls = mock(t,
+    [400, { error: { code: 'invalid_request' } }], { id, status: 'stopped' }, { id, status: 'starting' },
+    { id, status: 'running' }, { ...output, stdout: 'ok' });
+  assert.equal((await instance().exec('echo ok')).stdout, 'ok');
+  assert.deepEqual(calls.map(c => `${c.method} ${c.url.replace(/^https:\/\/[^/]+\/v1\/instances/, '')}`),
+    [`POST /${id}/exec`, `GET /${id}`, `POST /${id}/start`, `GET /${id}`, `POST /${id}/exec`]);
+});
+
+test('links are shared through a store, so a new process reuses them', async t => {
+  const link = `https://${id}-5173-secret123.agent37.app/`;
+  const calls = mock(t, { url: link, expires_at: Math.floor(Date.now() / 1000) + 3600 });
+  const store = new Map();
+  assert.equal((await instance({ urlStore: store }).url(5173)).url, link);
+  assert.equal((await instance({ urlStore: store }).url(5173)).url, link, 'no second request');
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].body, { port: 5173, ttl_seconds: 3600, embed: true });
+  assert.deepEqual([...store.keys()], [`${id}:5173:embed`]);
+});
+
+test('process status is parsed from the instance', async t => {
+  mock(t, { ...output, stdout: '{"known":true,"running":true,"port":5173,"startedAt":1700000000}\n' },
+    { ...output, stdout: '{"known":false}\n' });
+  assert.deepEqual(await instance().processStatus('web'), { known: true, running: true, port: 5173, startedAt: 1700000000 });
+  assert.deepEqual(await instance().processStatus('nope'), { known: false });
+});
+
+test('writeFiles writes a few files at a time', async t => {
+  mock(t, ...Array.from({ length: 10 }, () => output));
+  let active = 0, peak = 0;
+  const request = https.request;
+  t.mock.method(https, 'request', (...args) => {
+    active++; peak = Math.max(peak, active);
+    const req = request(...args);
+    const end = req.end;
+    req.end = data => setTimeout(() => { active--; end(data); }, 5);
+    return req;
+  });
+  await instance().writeFiles(Array.from({ length: 10 }, (_, i) => ({ path: `f${i}.txt`, content: 'x' })));
+  assert.ok(peak > 1 && peak <= 6, `peak ${peak}`);
+});
+
+test('listing scripts are valid shell, and their output parses', () => {
+  for (const script of [listFilesScript('/home/node/app', { skip: ['dist'], max: 10, maxDepth: 3 }), listProcessesScript()]) {
+    assert.equal(spawnSync('sh', ['-n'], { input: script }).status, 0);
+  }
+  const command = Buffer.from('cd app\nexec npm run dev').toString('base64');
+  assert.deepEqual(parseProcessList(`web\t1\t5173\t1700000000\t1\t${command}\njob\t0\t\t0\t0\t\n`), [
+    { name: 'job', running: false, port: null, startedAt: 0, restartOnBoot: false, command: '' },
+    { name: 'web', running: true, port: 5173, startedAt: 1700000000, restartOnBoot: true, command: 'cd app\nexec npm run dev' },
+  ]);
+  const listing = gzipSync('f\t12\t1700000000.5\tsrc/a.ts\0d\t4096\t1700000000\tsrc\0f\t1\t1\textra\0');
+  assert.deepEqual(parseFileList(listing.toString('base64'), 2), {
+    entries: [
+      { path: 'src/a.ts', type: 'file', size: 12, modifiedAt: 1700000000.5 },
+      { path: 'src', type: 'directory', size: 0, modifiedAt: 1700000000 },
+    ],
+    more: true,
+  });
+});
+
+test('runTogether sends one exec and gives each part its own result', async t => {
+  const b64 = s => Buffer.from(s).toString('base64');
+  const calls = mock(t, { ...output, stdout: `0\t${b64('one\n')}\t\n3\t\t${b64('oops\n')}\n` });
+  const result = await instance().runTogether({ a: 'echo one', b: 'echo oops >&2; exit 3' });
+  assert.equal(calls.length, 1);
+  assert.deepEqual([result.a.exit_code, result.a.stdout, result.b.exit_code, result.b.stderr], [0, 'one\n', 3, 'oops\n']);
+  assert.equal(spawnSync('sh', ['-n'], { input: calls[0].body.command }).status, 0);
+});
+
+test('fork copies the instance and returns a handle on the copy', async t => {
+  const copy = 'zz98yx76wv';
+  const calls = mock(t, [201, { id: copy, status: 'running' }]);
+  const forked = await instance({ workingDirectory: '/home/node/app' }).fork({ name: 'copy' });
+  assert.equal(await forked.id(), copy);
+  assert.equal(forked.workingDirectory, '/home/node/app');
+  assert.equal(calls[0].url, `${control}/${id}/fork`);
+  assert.deepEqual(calls[0].body, { name: 'copy' });
+});

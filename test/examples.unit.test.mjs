@@ -1,0 +1,55 @@
+// The example tool set (examples/tools/builder-tools.ts), against a mocked API.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Agent37Api, Agent37Instance } from '../dist/index.js';
+import { builderTools } from '../examples/tools/builder-tools.ts';
+import { control, id, mock, output } from './mock.mjs';
+
+const instance = () => new Agent37Instance({ api: new Agent37Api('unit-test-only'), id, workingDirectory: '/home/node/project' });
+
+test('queued edits, clipped output, and a preview link the model never sees', async t => {
+  const link = `https://${id}-5173-secret123.agent37.app/`;
+  const calls = mock(t,
+    output, output, // two edits of one file, in order
+    { ...output, stdout: 'x'.repeat(50) }, // shell
+    { ...output, stdout: '1700000000' }, // ensureProcess
+    { url: link, expires_at: Math.floor(Date.now() / 1000) + 28800 }, // signed URL
+  );
+  const previews = [];
+  const tools = builderTools(instance(), { maxOutput: 20, onPreview: p => previews.push(p) });
+  assert.deepEqual(Object.keys(tools), ['shell', 'start_server', 'edit_file', 'write_file', 'open_preview']);
+
+  await Promise.all([
+    tools.edit_file.execute({ path: 'a.js', edits: [{ old_text: 'one', new_text: 'two' }] }, {}),
+    tools.edit_file.execute({ path: './a.js', edits: [{ old_text: 'two', new_text: 'three' }] }, {}),
+  ]);
+  const sent = calls.slice(0, 2).map(c => Buffer.from(c.body.command.match(/^printf %s '([^']+)'/)[1], 'base64').toString());
+  assert.deepEqual(sent.map(s => JSON.parse(s)[0].newText), ['two', 'three']);
+
+  assert.match((await tools.shell.execute({ command: 'cat big' }, {})).stdout, /characters cut/);
+
+  const opened = await tools.open_preview.execute({ port: 5173, path: '/about' }, {});
+  assert.equal(opened.opened, `https://${id}-5173-••••••••.agent37.app/about`);
+  assert.ok(!JSON.stringify(opened).includes('secret123'));
+  assert.deepEqual(previews, [{ url: `${link}about`, port: 5173, path: '/about' }]);
+  assert.match(calls[3].body.command, /server-5173/);
+  assert.equal(calls[4].url, `${control}/${id}/signed-url`);
+});
+
+test('the example refuses paths outside the project, other sites and reserved ports', async t => {
+  mock(t);
+  const tools = builderTools(instance());
+  await assert.rejects(tools.write_file.execute({ path: '../escape.txt', content: 'x' }, {}), /outside the project/);
+  const schema = tools.open_preview.inputSchema;
+  assert.equal(schema.safeParse({ port: 7681 }).success, false);
+  for (const path of ['//evil.example/x', '/\\evil.example', 'https://evil.example', 'about']) {
+    assert.equal(schema.safeParse({ port: 5173, path }).success, false, path);
+  }
+  assert.equal(schema.safeParse({ port: 5173, path: '/a//b?x=1' }).success, true);
+});
+
+test('open_preview refuses a port start_server did not start', async t => {
+  mock(t, [200, { ...output, exit_code: 1, stderr: 'Nothing was started under the name server-8080.' }]);
+  const tools = builderTools(instance());
+  await assert.rejects(tools.open_preview.execute({ port: 8080 }, {}), /Nothing was started on port 8080 with start_server/);
+});
