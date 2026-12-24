@@ -29,6 +29,9 @@ export const DEFAULT_STATE_DIR = '.agent37-kit';
 /** A process name: lowercase letters, digits, dots, dashes and underscores. */
 export const PROCESS_NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 
+/** Exit codes the process scripts use for failures a caller may handle. Any other non-zero code: it didn't start. */
+export const PROCESS_EXIT = { unknown: 3, portTaken: 4 } as const;
+
 export interface StartProcessOptions {
   /** Absolute folder the command starts in. */
   cwd: string;
@@ -89,17 +92,21 @@ const portHelpers = `
 command -v curl > /dev/null || { echo "This image has no curl, which is needed to check the port." >&2; exit 1; }
 IP=$(hostname -i | cut -d' ' -f1)
 # Any answer counts, even an error page: curl exits 7 when nobody listens and 28 when nothing replies in time.
-answers() { curl -s -o /dev/null -m 5 "http://$1:$PORT/"; c=$?; [ $c -ne 7 ] && [ $c -ne 28 ]; }
-up() { answers "$IP"; }
+# $2: seconds to wait for a reply (default 5).
+answers() { curl -s -o /dev/null -m "\${2:-5}" "http://$1:$PORT/"; c=$?; [ $c -ne 7 ] && [ $c -ne 28 ]; }
+up() { answers "$IP" "$1"; }
+# Wait up to a minute for the port. Each check waits only for what is left of the minute, so a server
+# that accepts connections but never replies can't stretch it.
 wait_up() {
   begin=$(date +%s)
-  while [ $(( $(date +%s) - begin )) -lt 60 ]; do
-    up && return 0
-    running || { sleep 0.5; up && return 0; echo "The command stopped before port $PORT answered:" >&2; log_end 30 >&2; return 1; }
-    [ $(( $(date +%s) - begin )) -ge 3 ] && answers localhost && break # it is up, but only for the instance itself
+  while :; do
+    left=$(( 60 - ($(date +%s) - begin) )); [ $left -le 0 ] && break; [ $left -gt 5 ] && left=5
+    up $left && return 0
+    running || { sleep 0.5; up 2 && return 0; echo "The command stopped before port $PORT answered:" >&2; log_end 30 >&2; return 1; }
+    [ $(( $(date +%s) - begin )) -ge 3 ] && answers localhost 1 && break # it is up, but only for the instance itself
     sleep 0.3
   done
-  if answers localhost; then echo "The server only listens on localhost. Start it with host 0.0.0.0." >&2
+  if answers localhost 2; then echo "The server only listens on localhost. Start it with host 0.0.0.0." >&2
   else echo "Port $PORT did not answer within a minute:" >&2; log_end 30 >&2; fi
   return 1
 }
@@ -156,7 +163,7 @@ export function startProcess(name: string, command: string, options: StartProces
   if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error('port must be 1-65535');
   return `${helpers(name, stateDir)}${port ? `PORT=${port}\n${portHelpers}` : ''}
 stop
-${port ? `up && { echo "Port ${port} is already used by another program." >&2; exit 1; }` : ''}
+${port ? `up 2 && { echo "Port ${port} is already used by another program." >&2; exit ${PROCESS_EXIT.portTaken}; }` : ''}
 printf %s '${script(command, options)}' | base64 -d > "$D/$N.sh"
 printf %s '${Buffer.from(command, 'utf8').toString('base64')}' > "$D/$N.cmd"
 ${port ? `echo ${port} > "$D/$N.port"` : `rm -f "$D/$N.port"`}
@@ -251,7 +258,7 @@ log_end ${lines}
 export function ensureProcess(name: string, stateDir = DEFAULT_STATE_DIR): string {
   checkName(name);
   return `${helpers(name, stateDir)}
-[ -f "$D/$N.sh" ] || { echo "Nothing was started under the name $N." >&2; exit 1; }
+[ -f "$D/$N.sh" ] || { echo "Nothing was started under the name $N." >&2; exit ${PROCESS_EXIT.unknown}; }
 PORT=$(cat "$D/$N.port" 2>/dev/null)
 if [ -n "$PORT" ]; then
 ${portHelpers}
@@ -259,7 +266,7 @@ ${portHelpers}
     up || wait_up || exit 1
   else
     # Ours is gone; something else answering there is not ours to show.
-    up && { echo "Port $PORT is answered by another program, not by $N." >&2; exit 1; }
+    up 2 && { echo "Port $PORT is answered by another program, not by $N." >&2; exit ${PROCESS_EXIT.portTaken}; }
     start
     wait_up || exit 1
   fi
@@ -267,5 +274,30 @@ else
   running || start
 fi
 stat -c %Y "$D/$N.pid" 2>/dev/null || true
+`;
+}
+
+/**
+ * Stop a known process and start it again with its saved command, port and
+ * boot setting, waiting for its port like `startProcess`. Unlike
+ * `stopProcess` + `startProcess`, the caller needn't know the command. Fails
+ * for a name nothing was started under. Prints the log's last lines.
+ */
+export function restartProcess(name: string, stateDir = DEFAULT_STATE_DIR): string {
+  checkName(name);
+  return `${helpers(name, stateDir)}
+[ -f "$D/$N.sh" ] || { echo "Nothing was started under the name $N." >&2; exit ${PROCESS_EXIT.unknown}; }
+PORT=$(cat "$D/$N.port" 2>/dev/null)
+stop
+if [ -n "$PORT" ]; then
+${portHelpers}
+  up 2 && { echo "Port $PORT is answered by another program, not by $N." >&2; exit ${PROCESS_EXIT.portTaken}; }
+  start
+  wait_up || exit 1
+else
+  start
+  sleep 1; running && echo "(still running)" || echo "(already exited)"
+fi
+log_end 15
 `;
 }

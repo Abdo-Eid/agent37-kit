@@ -186,6 +186,7 @@ find . -mindepth 1 ${depth} ${pruneExpr} -printf '%y\\t%s\\t%T@\\t%P\\0' | head 
 }
 
 export function parseFileList(stdout: string, max = 5000): { entries: FileListEntry[]; more: boolean } {
+  if (!stdout.trim()) return { entries: [], more: false };
   const records = gunzipSync(Buffer.from(stdout, 'base64')).toString('utf8').split('\0').filter(Boolean);
   const entries = records.slice(0, max).map(record => {
     const [kind, size, modified, ...rest] = record.split('\t');

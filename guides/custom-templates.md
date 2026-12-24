@@ -67,8 +67,8 @@ For the last three, the edge's signed link or API key is the only gate, so a pre
 
 It starts FROM Agent37's base image, keeps tini as process 1, and replaces the entrypoint with one that runs Agent37's two documented hooks the same way the base image does and then waits instead of starting the terminal. An instance of it, measured:
 
-- **Terminal:** nothing listens on 7681 (or 3737), so there's no terminal to leak.
-- **File API:** absent (`502 container_unreachable`). Use the shell file layer in this repo.
+- **Terminal:** nothing listens on 7681, so there's no terminal to leak.
+- **File API:** the kit's file server, baked in at `/usr/local/lib/agent37-kit/file-server.cjs` and started by the entrypoint on 3737 before the hooks, with paths kept under `/home/node`. Use the template with `fileApi: 'baked'`. Measured on a cloud build: up from boot, also on an instance that doesn't use it, where `runner` could neither claim it nor write a claim. After `setupFileApi()` it took its secret, and `runner` could neither read the secret, nor call the server unsigned, nor replace the secret.
 - **Boot hook:** works. A server started with `startProcess(..., { restartOnBoot: true })` came back with a new process after a stop and start.
 - **Second user:** `runner` exists, and it gets `Permission denied` on `/proc/1/environ`, so code run as it can't read the platform tokens there. The default `node` user still can. Start it with a clean environment, because `runuser` passes the caller's on (all 25 platform variables, measured): exec as root, then `runuser -u runner -- env -i HOME=/home/runner PATH=/usr/local/bin:/usr/bin:/bin <command>`.
 - **Start-up:** the first create from the new template reached `running` in 5.5 s, against 1.5-2 s for `agent37-base`.

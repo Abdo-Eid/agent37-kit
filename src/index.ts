@@ -4,7 +4,7 @@
 
 // One instance: commands, files, long-running processes, links, settings, lifecycle.
 export {
-  Agent37Instance, maskSecret,
+  Agent37Instance, FILE_SERVER_PROCESS, maskSecret,
   type CreateInstanceOptions, type InstanceOptions, type InstanceSettings, type PortLink, type ProcessStatus,
   type StartOptions, type UrlOptions, type UrlStore,
 } from './instance.js';
@@ -18,4 +18,7 @@ export {
 export { packFolder } from './client/pack.js';
 export type { FileListEntry, ListFilesOptions, TextEdit } from './client/files.js';
 export type { ProcessEntry } from './client/background.js';
+// The file server on port 3737 and its client (DECISIONS.md, "The file API").
+export { FILE_API_PORT, FileApiClient, deriveFileSecret, signRequest, type FileApiState } from './client/file-api.js';
+export { FILE_SERVER, FILE_SERVER_PROTOCOL, FILE_SERVER_VERSION } from './client/file-server.js';
 export { Agent37Error } from './errors.js';

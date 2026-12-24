@@ -12,14 +12,17 @@ import {
   type PortUrl, type TemplateInfo,
 } from './client/api.js';
 import {
-  DEFAULT_STATE_DIR, STRIP_PLATFORM_ENV, ensureProcess, listProcesses, parseProcessList, processLogs, processStatus,
-  startProcess, stopProcess, type ProcessEntry,
+  DEFAULT_STATE_DIR, PROCESS_EXIT, STRIP_PLATFORM_ENV, ensureProcess, listProcesses, parseProcessList, processLogs, processStatus,
+  restartProcess, startProcess, stopProcess, type ProcessEntry,
 } from './client/background.js';
 import {
   editFile, listFiles, readFile, runTogether, writeFile,
   type FileListEntry, type ListFilesOptions, type Run, type TextEdit,
 } from './client/files.js';
 import { quote } from './client/shell.js';
+import { FILE_SERVER, FILE_SERVER_VERSION } from './client/file-server.js';
+import { FILE_API_PORT, FileApiClient, claimScript, deriveFileSecret, isUnavailable, type FileApiState } from './client/file-api.js';
+import type { Readable } from 'node:stream';
 
 export interface InstanceOptions {
   /** The instance ID, or a function that returns it once the instance runs (Agent37Sandbox passes its own). */
@@ -35,7 +38,7 @@ export interface InstanceOptions {
   /** Folder for process state, absolute or under the user's home. Default `.agent37-kit`. */
   stateDir?: string;
   /**
-   * Which ports `url()` and `publicUrl()` may make links for (7681, 22022 and
+   * Which ports `url()` and `publicUrl()` may make links for (3737, 7681, 22022 and
    * 22023 never): a list, or a check that may ask the instance. Default: any
    * other port. On agent images, set it: they run a file browser, a dashboard
    * and a gateway behind the edge with no login of their own.
@@ -43,6 +46,22 @@ export interface InstanceOptions {
   allowPorts?: number[] | ((port: number) => boolean | Promise<boolean>);
   /** Where links are kept for reuse. Default: this object's memory. See {@link UrlStore}. */
   urlStore?: UrlStore;
+  /**
+   * Whole-file reads and writes and folder downloads over the kit's file
+   * server on port 3737 instead of exec (DECISIONS.md, "The file API"):
+   * - `off` (default): exec only.
+   * - `baked`: the image runs the server (templates/builder); the kit only gives it its secret.
+   * - `install`: `setupFileApi()` writes the server to the instance and starts it.
+   * Exec stays the fallback whenever the server doesn't answer.
+   */
+  fileApi?: 'off' | 'baked' | 'install';
+  /**
+   * The file server's secret for an instance ID. Default: `deriveFileSecret`
+   * with `AGENT37_KIT_FILE_MASTER`, so nothing is stored per instance.
+   */
+  fileSecret?: (instanceId: string) => string | Promise<string>;
+  /** Tests only: the file server's address instead of `https://{id}-3737.agent37.app`. */
+  fileApiUrl?: string;
 }
 
 export interface CreateInstanceOptions extends Omit<InstanceOptions, 'id' | 'api'> {
@@ -159,6 +178,9 @@ export function maskSecret(url: string): string {
 
 const WRITE_CONCURRENCY = 6;
 
+/** The process name `fileApi: 'install'` runs the file server under. */
+export const FILE_SERVER_PROCESS = 'agent37-files';
+
 function checkWorkingDirectory(path: string) {
   if (!posix.isAbsolute(path) || path.includes('\0')) {
     throw new Agent37Error('workingDirectory must be an absolute Linux path', 'INVALID_ARGUMENT');
@@ -185,7 +207,14 @@ export class Agent37Instance {
   readonly #allowPorts: InstanceOptions['allowPorts'];
   readonly #urlStore: UrlStore;
   readonly #minting = new Map<string, Promise<PortLink>>();
-  readonly #ensuring = new Map<string, Promise<string>>();
+  /** Per process name: the last job queued, and the last ensure if nothing was queued after it. */
+  readonly #lanes = new Map<string, { tail: Promise<unknown>; lastEnsure?: Promise<unknown> }>();
+  readonly #fileApiMode: 'off' | 'baked' | 'install';
+  readonly #fileApiUrl?: string;
+  #fileSecret?: (instanceId: string) => string | Promise<string>;
+  /** What the last look at port 3737 found, and when (ms). Rechecked a minute after "absent". */
+  #fileState: { state: FileApiState; at: number } | undefined;
+  #fileClient?: Promise<FileApiClient>;
 
   /**
    * Create an instance, wait until it runs, and make `workingDirectory` if it
@@ -214,6 +243,8 @@ export class Agent37Instance {
       await api.waitUntilRunning(created.id, created.status, options.signal);
       if (options.workingDirectory) await instance.exec(`mkdir -p -- ${quote(options.workingDirectory)}`, { cwd: '/' });
     });
+    // A file server that doesn't come up leaves exec in charge; fileApiStatus() says why.
+    if ((options.fileApi ?? 'off') !== 'off') await instance.setupFileApi(options.signal).catch(() => undefined);
     return instance;
   }
 
@@ -229,6 +260,15 @@ export class Agent37Instance {
     this.#stateDir = options.stateDir ?? DEFAULT_STATE_DIR;
     this.#allowPorts = options.allowPorts;
     this.#urlStore = options.urlStore ?? new Map<string, PortLink>();
+    this.#fileApiMode = options.fileApi ?? 'off';
+    this.#fileApiUrl = options.fileApiUrl;
+    if (this.#fileApiMode !== 'off') {
+      const master = process.env.AGENT37_KIT_FILE_MASTER;
+      if (!options.fileSecret && !master) {
+        throw new Agent37Error('fileApi needs fileSecret, or AGENT37_KIT_FILE_MASTER in the environment', 'INVALID_ARGUMENT');
+      }
+      this.#fileSecret = options.fileSecret ?? (instanceId => deriveFileSecret(master!, instanceId));
+    }
   }
 
   /** The instance ID. */
@@ -263,10 +303,19 @@ export class Agent37Instance {
       throw new Agent37Error('timeoutSeconds must be an integer from 1 to 3600', 'INVALID_ARGUMENT');
     }
     // `cd` on its own line: in `cd X && a & b`, `b` would run outside X.
+    // With a timeout the command goes into a file first: as an argument
+    // (`timeout sh -c '<command>'`) Linux would refuse one over 128 KB.
+    // printf is built into sh, so writing the file has no such limit.
     const lines = [
       ...(this.#stripEnv ? [STRIP_PLATFORM_ENV] : []),
       `cd ${quote(cwd)} || exit 1`,
-      timeoutSeconds ? `exec timeout -k 5 ${timeoutSeconds} sh -c ${quote(command)}` : command,
+      ...(timeoutSeconds
+        ? [
+          'F=$(mktemp) || exit 1',
+          `printf '%s\\n' ${quote(command)} > "$F"`,
+          `timeout -k 5 ${timeoutSeconds} sh "$F"; C=$?; rm -f "$F"; exit $C`,
+        ]
+        : [command]),
     ];
     return this.#exec(lines.join('\n'), { signal: options.signal, allowTruncated: true });
   }
@@ -284,20 +333,157 @@ export class Agent37Instance {
    * whole: readers see the old file or the new one. Through a symlink it
    * replaces the target; an existing file keeps its mode.
    */
-  writeFile(path: string, content: string | Buffer, signal?: AbortSignal): Promise<void> {
-    return writeFile(this.#run, this.resolve(path), content, signal);
+  async writeFile(path: string, content: string | Buffer, signal?: AbortSignal): Promise<void> {
+    const target = this.resolve(path);
+    const http = await this.#httpFiles(signal);
+    if (http) {
+      try {
+        await http.write(target, Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8'), signal);
+        return;
+      } catch (error) {
+        if (!isUnavailable(error)) throw error;
+        this.#fileApiDown();
+      }
+    }
+    return writeFile(this.#run, target, content, signal);
   }
 
   /**
    * Read a whole file of any size, text or binary: a `Buffer`, or a string
-   * with `encoding`. Large files come in 360 KiB pieces, because exec output is
-   * capped at 512 KB. A missing file throws an `Agent37Error` with code `NOT_FOUND`.
+   * with `encoding`. Over exec, large files come in 360 KiB pieces, because exec
+   * output is capped at 512 KB. A missing file throws an `Agent37Error` with code `NOT_FOUND`.
    */
-  readFile(path: string): Promise<Buffer>;
-  readFile(path: string, encoding: BufferEncoding): Promise<string>;
-  async readFile(path: string, encoding?: BufferEncoding): Promise<Buffer | string> {
-    const buffer = await readFile(this.#run, this.resolve(path));
+  readFile(path: string, signal?: AbortSignal): Promise<Buffer>;
+  readFile(path: string, encoding: BufferEncoding, signal?: AbortSignal): Promise<string>;
+  async readFile(path: string, encodingOrSignal?: BufferEncoding | AbortSignal, maybeSignal?: AbortSignal): Promise<Buffer | string> {
+    const encoding = typeof encodingOrSignal === 'string' ? encodingOrSignal : undefined;
+    const signal = typeof encodingOrSignal === 'string' ? maybeSignal : encodingOrSignal;
+    const target = this.resolve(path);
+    let buffer: Buffer | undefined;
+    const http = await this.#httpFiles(signal);
+    if (http) {
+      try {
+        buffer = await http.read(target, signal);
+      } catch (error) {
+        if (!isUnavailable(error)) throw error;
+        this.#fileApiDown();
+      }
+    }
+    buffer ??= await readFile(this.#run, target);
     return encoding ? buffer.toString(encoding) : buffer;
+  }
+
+  /**
+   * A whole folder as a `.tar.gz` stream, unpacking to one folder named after
+   * it. Leaves out `node_modules` and `.git` unless `skip` says otherwise, and
+   * the kit's own state. Streams from the file server when it runs; over exec
+   * the archive is built on the instance and read back in pieces (slower, and
+   * held in memory).
+   */
+  async downloadFolder(dir = '.', options: { skip?: string[]; includeHidden?: boolean; signal?: AbortSignal } = {}): Promise<Readable> {
+    const target = this.resolve(dir);
+    const http = await this.#httpFiles(options.signal);
+    if (http) {
+      try {
+        return await http.archive(target, options);
+      } catch (error) {
+        if (!isUnavailable(error)) throw error;
+        this.#fileApiDown();
+      }
+    }
+    const skip = options.skip ?? ['node_modules', '.git'];
+    const excludes = ['.agent37-kit', '.agent37', '.agent37-*', ...skip, ...(options.includeHidden === false ? ['.[!.]*'] : [])]
+      .map(name => `--exclude=${quote(name)}`).join(' ');
+    const file = `.cache/agent37-kit/${randomUUID()}.tar.gz`;
+    const built = await this.#run(`mkdir -p "$HOME/.cache/agent37-kit" && cd ${quote(posix.dirname(target))} && ` +
+      `tar -czf "$HOME/${file}" ${excludes} -- ${quote(posix.basename(target) || '.')}; c=$?; [ $c -le 1 ] || exit $c`, options.signal);
+    if (built.exit_code !== 0) throw new Agent37Error(`Could not pack ${target}: ${built.stderr.trim().slice(0, 300)}`, 'READ_FAILED');
+    try {
+      const { Readable } = await import('node:stream');
+      return Readable.from([await readFile(this.#run, `${(await this.#run('printf %s "$HOME"')).stdout}/${file}`)]);
+    } finally {
+      await this.#run(`rm -f "$HOME/${file}"`).catch(() => undefined);
+    }
+  }
+
+  // ---- the file server (DECISIONS.md, "The file API") ----
+
+  #client(): Promise<FileApiClient> {
+    return this.#fileClient ??= this.#id().then(id => new FileApiClient(this.api, id, async keyId => this.#fileSecret!(keyId), this.#fileApiUrl));
+  }
+
+  #fileApiDown(): void {
+    this.#fileState = { state: { state: 'absent' }, at: Date.now() };
+  }
+
+  /** The file client when the server answered as ours with our secret, else null (use exec). One look per minute at most. */
+  async #httpFiles(signal?: AbortSignal): Promise<FileApiClient | null> {
+    if (this.#fileApiMode === 'off' || this.#user === 'root') return null;
+    const known = this.#fileState;
+    if (known?.state.state === 'ready') return this.#client();
+    if (known?.state.state === 'gateway') return null;
+    if (known && Date.now() - known.at < 60_000) return null;
+    const client = await this.#client();
+    const state = await client.probe(signal).catch((): FileApiState => ({ state: 'absent' }));
+    this.#fileState = { state, at: Date.now() };
+    return state.state === 'ready' ? client : null;
+  }
+
+  /**
+   * Make the file server usable: with `fileApi: 'install'`, write it to
+   * `~/.agent37-kit/` and start it (once, and again when the kit has a newer
+   * version); then give it this instance's secret over HTTPS. The secret never
+   * goes through exec, whose text another Linux user can read in /proc while
+   * it runs. `create()` and `fork()` call this when `fileApi` is on; call it
+   * yourself for an instance made before. Returns what answers on 3737.
+   *
+   * The secret goes in in two halves: one exec writes its sha256 to a file in
+   * the default user's private folder, then the secret is sent over HTTPS and
+   * the server takes it only if it matches. A fork (which starts with its
+   * parent's secret) and a new master go the same way.
+   */
+  async setupFileApi(signal?: AbortSignal): Promise<FileApiState> {
+    if (this.#fileApiMode === 'off') throw new Agent37Error('fileApi is off for this instance object', 'INVALID_ARGUMENT');
+    // The server must run as the default user, the one whose files it serves and whose folder holds its secret.
+    if (this.#user === 'root') throw new Agent37Error('The file API needs the default user, not root', 'INVALID_ARGUMENT');
+    const client = await this.#client();
+    let state = await client.probe(signal);
+    const outdated = (state.state === 'ready' || state.state === 'not_ready') && state.version !== FILE_SERVER_VERSION;
+    if (this.#fileApiMode === 'install' && (state.state === 'absent' || outdated)) {
+      await this.#installFileServer();
+      state = await client.probe(signal);
+    }
+    if (state.state === 'not_ready') {
+      // The hash of the secret goes in by exec (only the default user can write there), the secret over HTTPS.
+      const claimed = await this.#run(claimScript(await this.#fileSecret!(await this.#id())), signal);
+      if (claimed.exit_code !== 0) throw new Agent37Error(claimed.stderr.trim() || 'Could not claim the file secret', 'WRITE_FAILED');
+      await client.provision(signal);
+      state = await client.probe(signal);
+    }
+    this.#fileState = { state, at: Date.now() };
+    return state;
+  }
+
+  /** What answers on port 3737 now: our server ready, ours without the secret, Agent37's gateway, or nothing. */
+  async fileApiStatus(signal?: AbortSignal): Promise<FileApiState> {
+    const state = await (await this.#client()).probe(signal);
+    this.#fileState = { state, at: Date.now() };
+    return state;
+  }
+
+  async #installFileServer(): Promise<void> {
+    const write = await this.#run([
+      `node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>18||(a===18&&b>=15)?0:40)' ` +
+        `|| { echo "The file server needs Node 18.15 or newer." >&2; exit 40; }`,
+      'D="$HOME/.agent37-kit"; mkdir -p "$D" && chmod 700 "$D"',
+      `printf %s '${Buffer.from(FILE_SERVER, 'utf8').toString('base64')}' | base64 -d > "$D/file-server.cjs.new"`,
+      'mv -f "$D/file-server.cjs.new" "$D/file-server.cjs"',
+    ].join('\n'));
+    if (write.exit_code !== 0) throw new Agent37Error(write.stderr.trim() || 'Could not write the file server', 'PROCESS_FAILED');
+    // Again after a crash; every 30 s while the port is taken (3); never for bad settings (2) or an old Node (4).
+    await this.startProcess(FILE_SERVER_PROCESS,
+      'while :; do node "$HOME/.agent37-kit/file-server.cjs"; c=$?; case $c in 2|4) exit $c ;; 3) sleep 30 ;; *) sleep 1 ;; esac; done',
+      { cwd: '/', port: FILE_API_PORT, restartOnBoot: true });
   }
 
   /**
@@ -331,7 +517,7 @@ export class Agent37Instance {
     const worker = async () => {
       while (next < files.length) {
         const i = next++;
-        await writeFile(this.#run, paths[i]!, files[i]!.content, signal);
+        await this.writeFile(paths[i]!, files[i]!.content, signal);
       }
     };
     await Promise.all(Array.from({ length: Math.min(WRITE_CONCURRENCY, files.length) }, worker));
@@ -354,26 +540,62 @@ export class Agent37Instance {
    * name. It outlives the request. With `port`, resolves once the port answers
    * on the instance's address. Returns the log's last lines.
    */
-  async startProcess(name: string, command: string, options: StartOptions = {}): Promise<string> {
-    const out = await this.#run(startProcess(name, command, {
+  startProcess(name: string, command: string, options: StartOptions = {}): Promise<string> {
+    const script = startProcess(name, command, {
       cwd: this.resolve(options.cwd ?? '.'), port: options.port, restartOnBoot: options.restartOnBoot,
       stripPlatformEnv: this.#stripEnv,
-    }, this.#stateDir));
-    if (out.exit_code !== 0) throw new Error(out.stderr.trim() || `The process ${name} did not start.`);
-    return out.stdout.trim();
+    }, this.#stateDir);
+    return this.#inLane(name, 'other', () => this.#processScript(name, script, 'did not start'));
   }
 
-  /** Stop a process and forget it. */
+  /**
+   * Stop a process and start it again with the command, port and boot
+   * setting it was started with, waiting for its port like `startProcess`.
+   * Fails with `NOT_FOUND` for a name nothing was started under. Returns the
+   * log's last lines.
+   */
+  restartProcess(name: string): Promise<string> {
+    return this.#inLane(name, 'other', () => this.#processScript(name, restartProcess(name, this.#stateDir), 'did not restart'));
+  }
+
+  /** Stop a process and forget it, so neither the boot hook nor `ensureProcess` starts it again. */
   async stopProcess(name: string): Promise<void> {
-    const out = await this.#run(stopProcess(name, this.#stateDir));
-    if (out.exit_code !== 0) throw new Error(out.stderr.trim() || `Could not stop ${name}.`);
+    await this.#inLane(name, 'other', () => this.#processScript(name, stopProcess(name, this.#stateDir), 'could not be stopped'));
   }
 
   /** Whether a process is known (was started and not stopped), whether it runs, its port and when it started (epoch seconds). */
   async processStatus(name: string): Promise<ProcessStatus> {
-    const out = await this.#run(processStatus(name, this.#stateDir));
-    if (out.exit_code !== 0) throw new Error(out.stderr.trim() || `Could not read the status of ${name}.`);
-    return JSON.parse(out.stdout.trim()) as ProcessStatus;
+    return JSON.parse(await this.#processScript(name, processStatus(name, this.#stateDir), 'has no readable status')) as ProcessStatus;
+  }
+
+  /** Run one process script; its known failures become error codes. */
+  async #processScript(name: string, script: string, failure: string): Promise<string> {
+    const out = await this.#run(script);
+    if (out.exit_code === 0) return out.stdout.trim();
+    const reason = out.stderr.trim() || `${name} ${failure}.`;
+    if (out.exit_code === PROCESS_EXIT.unknown) throw new Agent37Error(reason, 'NOT_FOUND', { process: name });
+    if (out.exit_code === PROCESS_EXIT.portTaken) throw new Agent37Error(reason, 'PORT_IN_USE', { process: name });
+    throw new Agent37Error(reason, 'PROCESS_FAILED', { process: name, exitCode: out.exit_code });
+  }
+
+  /**
+   * Run process jobs for one name one after another, so an ensure waits for
+   * a start still on its way instead of finding nothing. Ensures queued back
+   * to back share one run.
+   */
+  #inLane<T>(name: string, kind: 'ensure' | 'other', job: () => Promise<T>): Promise<T> {
+    const lane = this.#lanes.get(name) ?? { tail: Promise.resolve() as Promise<unknown> };
+    if (kind === 'ensure' && lane.lastEnsure) return lane.lastEnsure as Promise<T>;
+    const run = lane.tail.catch(() => undefined).then(job);
+    lane.tail = run;
+    lane.lastEnsure = kind === 'ensure' ? run : undefined;
+    this.#lanes.set(name, lane);
+    const settle = () => {
+      if (lane.tail === run) this.#lanes.delete(name);
+      else if (lane.lastEnsure === run) lane.lastEnsure = undefined;
+    };
+    run.then(settle, settle);
+    return run;
   }
 
   /**
@@ -394,18 +616,13 @@ export class Agent37Instance {
 
   /**
    * Make sure a process started before still runs, starting it again with its
-   * saved command if not (and waiting for its port). Two calls at once share
-   * one start. Fails for a name nothing was started under.
+   * saved command if not (and waiting for its port). It waits for a start,
+   * restart or stop of the same name sent through this object, and two calls
+   * at once share one run. Fails with `NOT_FOUND` for a name nothing was
+   * started under, and `PORT_IN_USE` when another program answers its port.
    */
   ensureProcess(name: string): Promise<string> {
-    const running = this.#ensuring.get(name);
-    if (running) return running;
-    const started = this.#run(ensureProcess(name, this.#stateDir)).then(out => {
-      if (out.exit_code !== 0) throw new Error(out.stderr.trim() || `${name} did not start.`);
-      return out.stdout.trim();
-    }).finally(() => this.#ensuring.delete(name));
-    this.#ensuring.set(name, started);
-    return started;
+    return this.#inLane(name, 'ensure', () => this.#processScript(name, ensureProcess(name, this.#stateDir), 'did not start'));
   }
 
   // ---- browser URLs ----
@@ -413,7 +630,7 @@ export class Agent37Instance {
   /**
    * A private browser link to a port. Anyone holding it gets in until it
    * expires, and it can't be revoked earlier: keep it out of logs and away
-   * from models (`maskedUrl` is safe). Refuses 7681, 22022, 22023 and ports
+   * from models (`maskedUrl` is safe). Refuses 3737, 7681, 22022, 22023 and ports
    * `allowPorts` doesn't allow. A link is reused until half its life is gone.
    * A request to it wakes a sleeping instance.
    */
@@ -461,15 +678,19 @@ export class Agent37Instance {
    * Everything Agent37 knows about the instance: status, template revision,
    * size, settings, public ports. Reading it doesn't wake a sleeping instance
    * and doesn't count as activity (measured), so a UI can ask before deciding
-   * whether to run anything.
+   * whether to run anything. `signal` cancels the wait (as on every read here).
    */
-  async info(): Promise<InstanceInfo> {
-    return this.api.get(await this.#id());
+  async info(signal?: AbortSignal): Promise<InstanceInfo> {
+    return this.api.get(await this.#id(), signal);
   }
 
-  /** CPU, memory and disk use over the last `hours`, with the limits. Doesn't wake the instance. */
-  async metrics(hours = 1): Promise<Metrics> {
-    return this.api.metrics(await this.#id(), hours);
+  /**
+   * CPU, memory and disk use over the last `hours`, sampled about once a
+   * minute on the host, with the limits. Doesn't wake the instance. Empty for
+   * the first couple of minutes of a new instance.
+   */
+  async metrics(hours = 1, signal?: AbortSignal): Promise<Metrics> {
+    return this.api.metrics(await this.#id(), hours, signal);
   }
 
   /**
@@ -528,8 +749,8 @@ export class Agent37Instance {
   // ---- money: https://www.agent37.com/docs/agents-api/budgets.md ----
 
   /** What the instance may spend on Agent37's managed LLM and search, in micros ($1 = 1,000,000). $0 a month by default. */
-  async budget(): Promise<Budget> {
-    return this.api.budget(await this.#id());
+  async budget(signal?: AbortSignal): Promise<Budget> {
+    return this.api.budget(await this.#id(), signal);
   }
 
   async setMonthlyBudget(capMicros: number): Promise<Budget> {
@@ -537,8 +758,8 @@ export class Agent37Instance {
   }
 
   /** The instance's managed spend for one UTC month (`YYYY-MM`, default this month). */
-  async usage(month?: string): Promise<Record<string, unknown>> {
-    return this.api.instanceUsage(await this.#id(), month);
+  async usage(month?: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.api.instanceUsage(await this.#id(), month, signal);
   }
 
   // ---- lifecycle ----
@@ -575,10 +796,14 @@ export class Agent37Instance {
   async fork(changes: { name?: string; metadata?: Record<string, string> } = {}, signal?: AbortSignal): Promise<Agent37Instance> {
     const copy = await this.api.fork(await this.#id(), changes);
     await whileNamingInstance(copy.id, () => this.api.waitUntilRunning(copy.id, copy.status, signal));
-    return new Agent37Instance({
+    const forked = new Agent37Instance({
       id: copy.id, api: this.api, workingDirectory: this.workingDirectory, user: this.#user,
       stripPlatformEnv: this.#stripEnv, stateDir: this.#stateDir, allowPorts: this.#allowPorts, urlStore: this.#urlStore,
+      fileApi: this.#fileApiMode, fileSecret: this.#fileSecret, fileApiUrl: this.#fileApiUrl,
     });
+    // The copy's file server holds the parent's secret; give it its own (exec stays the fallback).
+    if (this.#fileApiMode !== 'off') await forked.setupFileApi(signal).catch(() => undefined);
+    return forked;
   }
 
   /** Delete the instance and its disk. */

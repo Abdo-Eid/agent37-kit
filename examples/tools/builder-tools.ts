@@ -16,10 +16,12 @@
 // - Changes to one file wait in line: Mastra runs tool calls in parallel, and
 //   two edits of one file at once would undo each other.
 // - File content never goes through `shell`, where quotes and $ signs break commands.
+import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
-import { Agent37Instance, isPreviewPort } from '../../dist/index.js';
+import { Agent37Error, Agent37Instance, isPreviewPort } from '../../dist/index.js';
+import { quote } from '../../dist/scripts.js';
 
 export interface BuilderToolsOptions {
   /** Absolute project folder. Paths outside it are refused. Default: the instance's working directory. */
@@ -59,23 +61,52 @@ export function builderTools(instance: Agent37Instance, options: BuilderToolsOpt
   };
   const appPort = z.number().int().min(1024).max(65535).refine(isPreviewPort, 'This port is reserved; use another, e.g. 5173');
 
+  // The limits stay out of the description: the tool handles them, and says what to do only when
+  // one is hit (DECISIONS.md, "Limits live in the tools"). Output goes to files on the instance;
+  // the model gets it whole when it is short, and its start, its end and the file's path when not.
+  const half = Math.floor(maxOutput / 2);
   const shell = createTool({
     id: 'shell',
     description:
       'Run a shell command in the project folder on the project\'s Linux computer and wait for it to finish. ' +
       'Use it to look around and read files ("ls -la", "cat index.html", "rg -n title"), install packages and run builds. ' +
-      `Output over ${maxOutput} characters loses its middle, so read long files in parts ("sed -n 1,200p app.js"). ` +
       'Change files with edit_file and write_file, not with this tool. Nobody can answer a question a command asks, ' +
       'so pass every choice as an option. For a server, use start_server.',
     inputSchema: z.object({ command: z.string().min(1).describe('The shell command. Each call starts in the project folder') }),
     execute: async ({ command }) => {
-      // Bounded, so a command that never ends (a dev server started here) can't hold the turn.
-      const out = await instance.exec(command, { cwd: folder, timeoutSeconds: 600 });
-      return {
-        exitCode: out.exit_code, stdout: clip(out.stdout), stderr: clip(out.stderr),
-        ...(out.exit_code === 124 && { note: 'Stopped after 10 minutes. Use start_server for anything that keeps running.' }),
-        ...(out.truncated && { note: 'Output was cut at 512 KB. Write long output to a file and read it in parts.' }),
-      };
+      const id = randomUUID();
+      const script = `${command}\n`;
+      // A command too big to travel inside one exec goes up as a file first.
+      const inline = Buffer.byteLength(script) < 600_000;
+      if (!inline) await instance.writeFile(`/home/node/.cache/agent37-kit/out/${id}.sh`, script);
+      const report = [
+        `O="$HOME/.cache/agent37-kit/out/${id}"; mkdir -p "\${O%/*}"`,
+        // Saved output doesn't pile up: older than a day goes, and at most the 20 newest stay.
+        'find "${O%/*}" -type f -mmin +1440 -delete 2>/dev/null; ls -t "${O%/*}" | tail -n +21 | sed "s|^|${O%/*}/|" | xargs -r rm -f',
+        ...(inline ? [`printf '%s' ${quote(script)} > "$O.sh"`] : []),
+        // Bounded, so a command that never ends (a dev server started here) can't hold the turn.
+        'timeout -k 5 600 sh "$O.sh" > "$O.out" 2> "$O.err" < /dev/null; C=$?; rm -f "$O.sh"',
+        `part() { if [ "$2" -le ${maxOutput} ]; then base64 -w0 "$1"; else { head -c ${half} "$1"; printf '\\n…\\n'; tail -c ${half} "$1"; } | base64 -w0; fi; }`,
+        'S1=$(wc -c < "$O.out"); S2=$(wc -c < "$O.err")',
+        `printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$C" "$S1" "$S2" "$(part "$O.out" $S1)" "$(part "$O.err" $S2)"`,
+        `[ "$S1" -le ${maxOutput} ] && rm -f "$O.out"; [ "$S2" -le ${maxOutput} ] && rm -f "$O.err"; true`,
+      ].join('\n');
+      const out = await instance.exec(report, { cwd: folder });
+      const [code = '', size1 = '0', size2 = '0', b1 = '', b2 = ''] = out.stdout.trim().split('\t');
+      // No report line: the wrapper itself was stopped (killed, out of memory). Never call that a success.
+      if (!/^\d+$/.test(code)) {
+        return { exitCode: out.exit_code || 1, stdout: '', stderr: clip(out.stderr), note: 'The command was stopped before it finished; its output is lost.' };
+      }
+      const text = (b64: string) => Buffer.from(b64, 'base64').toString('utf8');
+      const saved = [[Number(size1), 'out'], [Number(size2), 'err']]
+        .filter(([size]) => (size as number) > maxOutput)
+        .map(([size, kind]) => `~/.cache/agent37-kit/out/${id}.${kind} (${size} bytes)`);
+      const exitCode = Number(code);
+      const notes = [
+        ...(exitCode === 124 ? ['Stopped after 10 minutes. Use start_server for anything that keeps running.'] : []),
+        ...(saved.length ? [`The output was long; the middle is left out here. All of it is in ${saved.join(' and ')}: read parts with sed -n or rg.`] : []),
+      ];
+      return { exitCode, stdout: text(b1), stderr: text(b2) || clip(out.stderr), ...(notes.length && { note: notes.join(' ') }) };
     },
   });
 
@@ -141,9 +172,9 @@ export function builderTools(instance: Agent37Instance, options: BuilderToolsOpt
     }),
     execute: async ({ port, path }) => {
       // Only servers this tool set started; this also starts one again if it stopped.
-      await instance.ensureProcess(serverName(port)).catch((error: Error) => {
+      await instance.ensureProcess(serverName(port)).catch((error: unknown) => {
         // Say it in this tool's words when nothing was started; otherwise pass on why the server is down.
-        if (/^Nothing was started/.test(error.message)) {
+        if (error instanceof Agent37Error && error.code === 'NOT_FOUND') {
           throw new Error(`Nothing was started on port ${port} with start_server, so it can't be previewed.`);
         }
         throw error;

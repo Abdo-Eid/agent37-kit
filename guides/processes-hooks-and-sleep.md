@@ -12,7 +12,7 @@ A coding agent starts things that never finish: `npm run dev`, a watcher, a long
 
 Boot hooks run on boot only, not on a wake: a wake resumes the processes as they were, so there's nothing to restart.
 
-Sleep is what makes an idle project cheap: a sleeping instance pays only for its disk. You don't have to wait for the idle timeout either: `instance.sleep()` (`POST /v1/instances/{id}/sleep`) puts it to sleep at once (1.5 s measured), for example when a chat turn ends and nobody has the preview open.
+Sleep is what makes an idle project cheap: a sleeping instance pays only for its disk. Agent37's idle timer is usually the right judge of when (see "Let projects sleep on Agent37's timer" in [platform patterns](platform-patterns.md)); `instance.sleep()` (`POST /v1/instances/{id}/sleep`, 1.5 s measured) is for when you know nobody needs it, such as a closed project.
 
 Auto-sleep counts only traffic: exec requests and requests to a URL of the instance. A background job writing to disk is not activity. We measured an instance with `idle_timeout_seconds: 300` fall asleep 439 s after the last exec while a loop was still writing every second; the loop froze for the whole nap and resumed on wake. So a ten-minute build started in the background is paused halfway unless something keeps the instance busy. Either poll it (each exec counts as activity) or create the instance with a longer `idle_timeout_seconds` for that work.
 

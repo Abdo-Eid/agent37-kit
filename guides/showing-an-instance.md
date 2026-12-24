@@ -35,12 +35,41 @@ Four rules make the difference:
 
 - **One exec per view.** `runTogether` runs several scripts in one request and gives each its own exit code and output. `listProcesses()` and `listFiles()` are the same for one piece.
 - **"Running" comes from the process, not from its port.** `listProcesses` checks that the process ID still belongs to the process it started (by its start time), which takes no time and can't hang. Ask the port only when you need to know that a server answers: `startProcess` already waits for that when it starts one, and `ensureProcess` does when you are about to show it.
-- **Check the state in parallel, not first.** `info()` (`GET /v1/instances/{id}`) doesn't wake a sleeping instance and doesn't count as activity: we read it four times over 20 seconds on a sleeping instance and it stayed asleep. Read it alongside the exec when the instance is probably awake; read it first, alone, only when you must not wake a sleeper (a panel opened on an idle project).
+- **Ask about the state only when the answer changes what you do.** `info()` (`GET /v1/instances/{id}`) doesn't wake a sleeping instance and doesn't count as activity: we read it four times over 20 seconds on a sleeping instance and it stayed asleep. When your app knows the instance is awake (a reply just used a tool) skip it; when someone just looks at an idle project, read it first and show the last snapshot, marked asleep, instead of waking the instance. See "Which calls each situation needs" in [platform patterns](platform-patterns.md).
 - **Load once per change.** Two tabs that show parts of the same view should share one answer, and refresh when something changed (a chat turn ended, the user pressed Refresh), not on a timer: an exec counts as activity, so a timer keeps the instance awake and billed.
 
-## Usage meters without an exec
+## Usage meters, if you want them: two more lines in the same exec
 
-`box.metrics()` (`GET /v1/instances/{id}/metrics`, [docs](https://www.agent37.com/docs/agents-api/metrics.md)) returns CPU, memory and disk use, sampled about once a minute on the host, with the instance's limits. It is read from Agent37, not from the instance, so it costs no exec and doesn't wake anything. It measures the container's working set and the data disk, which is what the limits apply to; `free` and `df` inside the instance can see different numbers. Memory is empty on `vm` and `performance` instances: read it with `free` there.
+Many apps don't need meters at all. If yours does, memory and disk come cheapest from the exec the view already sends. Inside an Agent37 container `free` and `df` report the container's own numbers, not the host's. Measured on a default instance with 4 GB and a 4 GB disk:
+
+| | `free -b` (used / total) | `df` on `/home/node` (used) | `metrics()` (last sample) |
+|---|---|---|---|
+| idle | 32 MB / 4 GB | 1 MB | (no samples yet) |
+| after writing and reading 300 MB | 32 MB / 4 GB (page cache not counted) | 316 MB | |
+| a process holding 200 MB | 362 MB / 4 GB | 316 MB | 259 MB memory, 316 MB disk |
+
+The total is the instance's own limit, and the page cache doesn't inflate "used". The kernel's cgroup files (`/sys/fs/cgroup/memory.current`) don't exist in these containers, so don't build on them. Add a part to `runTogether`:
+
+```ts
+usage: `free -b | awk 'NR==2{print $3, $2}'; df -B1 --output=used,size /home/node | tail -1`,
+// stdout: "362500096 4294967296\n315715584 4319256576"
+```
+
+`box.metrics()` (`GET /v1/instances/{id}/metrics`, [docs](https://www.agent37.com/docs/agents-api/metrics.md)) is for history, not for a live meter. It is sampled about once a minute on the host, is empty for the first couple of minutes of a new instance, reports a smaller memory figure than `free` (259 MB against 362 MB above; the docs don't say which measure it is), and has no memory on `vm` and `performance` instances. Its strengths: it costs no exec, works while the instance sleeps, and keeps 14 days, which suits a usage chart or a billing view. If you call it next to a view, load it separately, so a slow answer can't hold the view back.
+
+## Stream a file to the UI from the model, write it to the instance once
+
+It is tempting to show a file "as it is written" by watching it grow on the instance. Don't: Agent37's edge holds an upload until it is complete and then passes it on in one burst (measured: 50 MB took 130 s from the client and about 0.5 s inside), so there is nothing to stream. And the one program that does see a half-written file is the dev server, which then shows a build error in the preview ([gateway#46](https://github.com/agent37-platform/gateway/issues/46)).
+
+The content exists before the instance gets it: it is the model's output, and it reaches your server first. Mastra streams a tool call's arguments while the model generates them (`tool-call-input-streaming-start`, then `tool-call-delta` chunks with the next piece of the arguments). Forward those to the browser and render the file as it is typed. When the call is complete, the tool writes the whole file once with `writeFile`, which lands whole:
+
+```text
+model writes write_file({ path: "src/App.jsx", content: "…" })
+  ├─ tool-call-delta chunks ──► browser: the file appears as it is typed (optimistic)
+  └─ the call is complete   ──► writeFile() once ──► the dev server sees one finished file
+```
+
+If the tool call fails, replace the optimistic view with the error or the file's real content. A user's own upload works the same way: show the progress and a preview from the browser's copy, and let the instance receive the finished file.
 
 ## Show what you already know first
 

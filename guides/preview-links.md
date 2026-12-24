@@ -49,11 +49,13 @@ An image can run its own services behind the edge. The base image runs a termina
 
 ## Never expose port 7681
 
-`agent37-base` and the agent images run a browser terminal on port 7681: `ttyd -W`, a writable bash as the default user. Agent37's templates repository shows this is on purpose (`AGENT37_TERMINAL_PORT`), and Agent37 will make a signed link for it if asked. Whoever holds that link has a shell in the instance. The client in this repo refuses to make a link for 7681, 22022 (SSH) or 22023 (the dashboard terminal) before any request is made, whatever `allowPorts` says:
+`agent37-base` and the agent images run a browser terminal on port 7681: `ttyd -W`, a writable bash as the default user. Agent37's templates repository shows this is on purpose (`AGENT37_TERMINAL_PORT`), and Agent37 will make a signed link for it if asked. Whoever holds that link has a shell in the instance. The client in this repo refuses to make a link for 7681, 22022 (SSH), 22023 (the dashboard terminal) or 3737 before any request is made, whatever `allowPorts` says:
 
 ```ts
-export const BLOCKED_PORTS = new Set([7681, 22022, 22023]);
+export const BLOCKED_PORTS = new Set([3737, 7681, 22022, 22023]);
 ```
+
+3737 is the instance's own API port: Agent37's gateway on agent images, whose file routes have no lock of their own, or the kit's file server where you run one. `https://{id}.agent37.app` reaches it only with the API key; a signed link would skip the key.
 
 If you build your own template without the terminal (see custom-templates.md), the port is free, but keep it blocked unless you need it.
 

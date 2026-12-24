@@ -9,6 +9,12 @@
  * - `START_FAILED`: an instance didn't get to `running`; `details.instanceId`
  *   names it when it was created by the call that failed.
  * - `NOT_FOUND`, `IS_DIRECTORY`, `CHANGED`: a file read that can't be done.
+ *   `NOT_FOUND` also means a process name nothing was started under.
+ * - `WRITE_FAILED`, `EDIT_FAILED`, `READ_FAILED`: a file operation failed on
+ *   the instance; the message says why.
+ * - `PORT_IN_USE`: another program already answers on a process's port.
+ * - `PROCESS_FAILED`: a process didn't start or come up on its port, or
+ *   couldn't be stopped; the message carries the reason and the log's end.
  * - `ABORTED`: the caller's signal fired.
  *
  * Messages never contain the API key, a command's text or a response body.

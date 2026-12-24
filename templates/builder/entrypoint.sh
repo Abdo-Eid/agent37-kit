@@ -18,6 +18,20 @@ run_hooks() {
   fi
 }
 
+# The kit's file server on port 3737, before the hooks start any app code. Started again
+# a second after a crash, every 30 s while the port is taken (exit 3), never for bad
+# settings (2) or an old Node (4). Paths it serves stay under /home/node. It waits for
+# its secret, which the backend sends over HTTPS (Agent37Instance.setupFileApi).
+KIT="${HOME}/.agent37-kit"
+mkdir -p "${KIT}" && chmod 700 "${KIT}"
+(
+  export KIT_FILES_ROOT=/home/node
+  while :; do
+    node /usr/local/lib/agent37-kit/file-server.cjs
+    case $? in 2|4) break ;; 3) sleep 30 ;; *) sleep 1 ;; esac
+  done
+) &
+
 run_hooks &
 
 # The main process must keep running, or the instance stops. Waiting in bash

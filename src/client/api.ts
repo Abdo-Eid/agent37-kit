@@ -112,9 +112,13 @@ export interface TemplateInfo {
  * - 7681: the browser terminal of `agent37-base` and the agent images (ttyd
  *   with `-W`, a writable bash as the default user). A link to it is a shell
  *   for whoever holds the link.
+ * - 3737: the instance's own API port, which `https://{id}.agent37.app`
+ *   serves behind the API key: Agent37's gateway on agent images (chat and
+ *   file API), the kit's file server where you run one. A link to it would
+ *   skip the key.
  * - 22022 and 22023: the platform's SSH and dashboard terminal.
  */
-export const BLOCKED_PORTS: ReadonlySet<number> = new Set([7681, 22022, 22023]);
+export const BLOCKED_PORTS: ReadonlySet<number> = new Set([3737, 7681, 22022, 22023]);
 
 /** Whether `port` may be exposed as a browser URL. */
 export function isPreviewPort(port: number): boolean {
@@ -182,6 +186,19 @@ function toRef(body: Json): InstanceRef {
   const ref: InstanceRef = { id, status };
   if (typeof created === 'number') ref.created = created;
   return ref;
+}
+
+/** Read a small answer body as text, at most `max` bytes. */
+export async function readText(stream: AsyncIterable<Buffer | string>, max = 1_000_000): Promise<string> {
+  const parts: Buffer[] = [];
+  let size = 0;
+  for await (const part of stream) {
+    const chunk = typeof part === 'string' ? Buffer.from(part) : part;
+    size += chunk.length;
+    if (size > max) break;
+    parts.push(chunk);
+  }
+  return Buffer.concat(parts).toString('utf8');
 }
 
 function parseBody(text: string): Json {
@@ -302,16 +319,16 @@ export class Agent37Api {
   }
 
   /** The whole instance object. */
-  async get(id: string): Promise<InstanceInfo> {
+  async get(id: string, signal?: AbortSignal): Promise<InstanceInfo> {
     validateId(id);
-    const body = await this.#json<InstanceInfo>('GET', `/instances/${id}`);
+    const body = await this.#json<InstanceInfo>('GET', `/instances/${id}`, undefined, signal);
     if (body.id !== id) malformed();
     return body;
   }
 
   /** Every instance in the workspace, newest first. Filter by `metadata` here: the API has no filter. */
-  async list(filter: { metadata?: Record<string, string> } = {}): Promise<InstanceInfo[]> {
-    const { data } = await this.#json<{ data?: InstanceInfo[] }>('GET', '/instances');
+  async list(filter: { metadata?: Record<string, string> } = {}, signal?: AbortSignal): Promise<InstanceInfo[]> {
+    const { data } = await this.#json<{ data?: InstanceInfo[] }>('GET', '/instances', undefined, signal);
     if (!Array.isArray(data)) malformed();
     const wanted = Object.entries(filter.metadata ?? {});
     return data.filter(i => wanted.every(([k, v]) => i.metadata?.[k] === v));
@@ -437,6 +454,56 @@ export class Agent37Api {
     return out as Output;
   }
 
+  // ---- the instance's own address: https://www.agent37.com/docs/agents-api/urls.md ----
+
+  /**
+   * One HTTP request to a port of the instance through Agent37's edge,
+   * `https://{id}-{port}.agent37.app`, with the API key (the edge checks it and
+   * doesn't pass it in). Resolves with the answer's status, headers and body
+   * as a stream, whatever the status. A connection lost before an answer, and
+   * the edge's own "try again" refusals, are retried when `body` can be sent
+   * again (no body, or a Buffer). A sleeping instance is woken by the request.
+   * `baseUrl` replaces the address (a local server in tests).
+   */
+  async instanceRequest(id: string, port: number, request: {
+    method: string; path: string; headers?: Record<string, string>; body?: Buffer;
+    signal?: AbortSignal; idleMs?: number; baseUrl?: string;
+  }): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: import('node:stream').Readable }> {
+    validateId(id);
+    const url = `${request.baseUrl ?? `https://${id}-${port}.agent37.app`}${request.path}`;
+    const transport = url.startsWith('http://') ? await import('node:http') : https;
+    const headers: Record<string, string> = { ...request.headers };
+    if (!request.baseUrl) headers['X-Agent37-Key'] = this.#key;
+    if (request.body) headers['Content-Length'] = String(request.body.length);
+    // A wake can hold the first byte for a while (Agent37 suggests at least three minutes);
+    // after that this is the longest silence allowed.
+    const idleMs = request.idleMs ?? 180_000;
+    for (let attempt = 0; ; attempt++) {
+      request.signal?.throwIfAborted();
+      const answer = await new Promise<import('node:http').IncomingMessage | null>(settle => {
+        const req = transport.request(url, { method: request.method, headers, signal: request.signal }, settle);
+        req.on('error', () => settle(null));
+        req.setTimeout(idleMs, () => req.destroy());
+        req.end(request.body);
+      });
+      if (answer === null) {
+        request.signal?.throwIfAborted();
+        if (attempt < 2) { await delay(1000, undefined, { signal: request.signal }); continue; }
+        throw new Agent37Error(`No answer from port ${port} of instance ${id} (connection failed)`, 'CONNECTION_FAILED');
+      }
+      const status = answer.statusCode ?? 0;
+      if (status === 503 && attempt < RETRY_WAITS_MS.length) {
+        // The edge refuses with try_again while the instance wakes or moves: read the small body to see.
+        const text = await readText(answer, 4096);
+        const code = codeOf(parseBody(text));
+        if (isRefusal(status, code)) { await delay(RETRY_WAITS_MS[attempt]!, undefined, { signal: request.signal }); continue; }
+        const { Readable } = await import('node:stream');
+        return { status, headers: answer.headers, body: Readable.from([text]) };
+      }
+      return { status, headers: answer.headers, body: answer };
+    }
+  }
+
   // ---- links: https://www.agent37.com/docs/agents-api/urls.md ----
 
   /**
@@ -473,8 +540,8 @@ export class Agent37Api {
     }
   }
 
-  async publicPorts(id: string): Promise<InstanceInfo['public_ports']> {
-    const body = await this.#json<Json>('GET', `/instances/${id}/public-ports`);
+  async publicPorts(id: string, signal?: AbortSignal): Promise<InstanceInfo['public_ports']> {
+    const body = await this.#json<Json>('GET', `/instances/${id}/public-ports`, undefined, signal);
     const list = Array.isArray(body.data) ? body.data : Array.isArray(body.public_ports) ? body.public_ports : null;
     if (!list) malformed();
     return list as InstanceInfo['public_ports'];
@@ -493,8 +560,8 @@ export class Agent37Api {
   // ---- money: https://www.agent37.com/docs/agents-api/budgets.md and billing.md ----
 
   /** What the instance may spend on Agent37's managed LLM and search. $0 a month by default. */
-  budget(id: string): Promise<Budget> {
-    return this.#json<Budget>('GET', `/instances/${id}/budget`);
+  budget(id: string, signal?: AbortSignal): Promise<Budget> {
+    return this.#json<Budget>('GET', `/instances/${id}/budget`, undefined, signal);
   }
 
   setBudget(id: string, monthlyCapMicros: number): Promise<Budget> {
@@ -511,14 +578,14 @@ export class Agent37Api {
   }
 
   /** The instance's managed spend for one UTC month (`YYYY-MM`, default this month). */
-  instanceUsage(id: string, month?: string): Promise<Json> {
-    return this.#json<Json>('GET', `/instances/${id}/usage${month ? `?month=${encodeURIComponent(month)}` : ''}`);
+  instanceUsage(id: string, month?: string, signal?: AbortSignal): Promise<Json> {
+    return this.#json<Json>('GET', `/instances/${id}/usage${month ? `?month=${encodeURIComponent(month)}` : ''}`, undefined, signal);
   }
 
   /** Everything the workspace spent, by day, instance and model, for up to 90 days (`YYYY-MM-DD`). */
-  usage(window: { from?: string; to?: string } = {}): Promise<Json> {
+  usage(window: { from?: string; to?: string } = {}, signal?: AbortSignal): Promise<Json> {
     const query = new URLSearchParams(Object.entries(window).filter(([, v]) => v) as Array<[string, string]>).toString();
-    return this.#json<Json>('GET', `/usage${query ? `?${query}` : ''}`);
+    return this.#json<Json>('GET', `/usage${query ? `?${query}` : ''}`, undefined, signal);
   }
 
   /**
@@ -527,30 +594,30 @@ export class Agent37Api {
    * doesn't wake a sleeping one. Memory is empty on `vm` and `performance`
    * instances. https://www.agent37.com/docs/agents-api/metrics.md
    */
-  metrics(id: string, hours = 1): Promise<Metrics> {
+  metrics(id: string, hours = 1, signal?: AbortSignal): Promise<Metrics> {
     validateId(id);
-    return this.#json<Metrics>('GET', `/instances/${id}/metrics?hours=${Math.max(1, Math.floor(hours))}`);
+    return this.#json<Metrics>('GET', `/instances/${id}/metrics?hours=${Math.max(1, Math.floor(hours))}`, undefined, signal);
   }
 
   /** The wallet balance and the workspace's limits. */
-  billing(): Promise<Json> {
-    return this.#json<Json>('GET', '/billing');
+  billing(signal?: AbortSignal): Promise<Json> {
+    return this.#json<Json>('GET', '/billing', undefined, signal);
   }
 
   // ---- templates: https://www.agent37.com/docs/agents-api/templates.md ----
 
   /** System templates first, then your workspace's, by name. */
-  async templates(): Promise<TemplateInfo[]> {
-    const { data } = await this.#json<{ data?: TemplateInfo[] }>('GET', '/templates');
+  async templates(signal?: AbortSignal): Promise<TemplateInfo[]> {
+    const { data } = await this.#json<{ data?: TemplateInfo[] }>('GET', '/templates', undefined, signal);
     if (!Array.isArray(data)) malformed();
     return data;
   }
 
   /** One template with its revisions, or `null` if there is none by that name. */
-  async template(name: string): Promise<TemplateInfo | null> {
+  async template(name: string, signal?: AbortSignal): Promise<TemplateInfo | null> {
     checkName(name);
     try {
-      return await this.#json<TemplateInfo>('GET', `/templates/${name}`);
+      return await this.#json<TemplateInfo>('GET', `/templates/${name}`, undefined, signal);
     } catch (error) {
       if (error instanceof Agent37Error && error.details?.status === 404) return null;
       throw error;

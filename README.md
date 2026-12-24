@@ -35,7 +35,7 @@ Save `await box.id()` with your own record: it is how you find the instance agai
 
 **Commands.** `exec(command, { cwd, timeoutSeconds })` runs a shell command and returns its exit code and output. If the instance is asleep it wakes, if it was stopped it is started, and a request Agent37 refused or a dropped connection is handled so the command runs exactly once ([limits and retries](guides/limits-and-retries.md)).
 
-**Files.** `writeFile`, `writeFiles`, `readFile` and `editFile` work on any image, without Agent37's file API. A write lands whole, so a dev server never sees half a file, and `editFile` runs in the instance, so only the changes travel ([files without a file API](guides/files-without-a-file-api.md)).
+**Files.** `writeFile`, `writeFiles`, `readFile` and `editFile` work on any image, without Agent37's file API. A write lands whole, so a dev server never sees half a file, and `editFile` runs in the instance, so only the changes travel ([files without a file API](guides/files-without-a-file-api.md)). For big files, `fileApi: 'install' | 'baked'` moves whole-file reads and writes, and `downloadFolder()`, onto the kit's own small file server on the instance, one HTTPS request each, with exec as the fallback.
 
 ```ts
 await box.editFile('src/App.jsx', [{ oldText: 'Hello', newText: 'Hi' }]);
@@ -43,9 +43,9 @@ await box.editFile('src/App.jsx', [{ oldText: 'Hello', newText: 'Hi' }]);
 
 **Processes.** `startProcess(name, command, { cwd, port, restartOnBoot })` starts something that keeps running after the request, like a dev server, and with a port returns only once the port answers. `restartOnBoot` uses Agent37's boot hook (a script its images run on every boot) to start it again after a restart. `processStatus`, `processLogs`, `ensureProcess` and `stopProcess` work by the same name, and `listProcesses()` reports them all in one quick exec ([processes, boot hooks and sleep](guides/processes-hooks-and-sleep.md)).
 
-**Views.** `listFiles(dir)` lists a folder tree in one exec, and `runTogether({ ... })` runs several scripts in one exec with a result for each, so a panel showing processes, files and a log costs one round trip ([showing an instance in your UI](guides/showing-an-instance.md)). `metrics()` reads memory and disk use from Agent37 without an exec.
+**Views.** `listFiles(dir)` lists a folder tree in one exec, and `runTogether({ ... })` runs several scripts in one exec with a result for each, so a panel showing processes, files and a log costs one round trip ([showing an instance in your UI](guides/showing-an-instance.md)). For live memory and disk meters, add `free` and `df` to that same exec (they report the container's own numbers); `metrics()` reads Agent37's history of CPU, memory and disk without an exec, for charts.
 
-**Links.** `url(port)` makes a private browser link for a port. By default it is an embed link: the secret sits in the hostname, so the page works inside an iframe on your site. It never links 7681, the base image's writable terminal. `allowPorts` narrows the ports further, and `urlStore` lets several server processes share one link per port ([preview links](guides/preview-links.md)). `publicUrl(port)` and `revokePublicUrl(port)` handle URLs anyone can open, for webhooks.
+**Links.** `url(port)` makes a private browser link for a port. By default it is an embed link: the secret sits in the hostname, so the page works inside an iframe on your site. It never links 7681, the base image's writable terminal, or 3737, the instance's own API port. `allowPorts` narrows the ports further, and `urlStore` lets several server processes share one link per port ([preview links](guides/preview-links.md)). `publicUrl(port)` and `revokePublicUrl(port)` handle URLs anyone can open, for webhooks.
 
 **Settings and lifecycle.** `info()` returns everything Agent37 knows about the instance. `configure({ autoSleep, idleTimeoutSeconds, network, env, metadata, … })` changes settings without a restart, including a network allowlist of domains. `resize`, `update` (move to a new template revision), `restart`, `start`, `stop`, `sleep`, `fork`, `snapshot` and `delete` do what they say and wait until the instance runs again. `budget()` and `setMonthlyBudget()` cover what the instance may spend on Agent37's managed model, which is $0 a month by default ([untrusted code](guides/untrusted-code.md)).
 
@@ -85,9 +85,11 @@ The examples use Mastra. All three send the model through Agent37's own OpenAI-c
 
 ## Guides
 
+[DECISIONS.md](DECISIONS.md) records why the kit is built this way and what is planned, with what would trigger each item. The guides show what can be done; take only what your product needs.
+
 Start with [patterns for a builder platform](guides/platform-patterns.md): keeping the project-to-instance mapping, forking a prepared instance for new projects in about 2 s, putting idle projects to sleep, one chat turn at a time, checkpoints, and what Agent37 could add. Then:
 
-- [Showing an instance in your UI](guides/showing-an-instance.md): one exec per view, measured at 0.9 s against 7.2 s for a chain of requests; usage meters without an exec.
+- [Showing an instance in your UI](guides/showing-an-instance.md): one exec per view, measured at 0.9 s against 7.2 s for a chain of requests; optional usage meters in the same exec.
 - [Limits and retries](guides/limits-and-retries.md): what fits in one request, what to repeat, and why round trips are the real cost.
 - [Files without a file API](guides/files-without-a-file-api.md)
 - [Preview links](guides/preview-links.md): links in iframes, links as passwords, linking only your app's ports.

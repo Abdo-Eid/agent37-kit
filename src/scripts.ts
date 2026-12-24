@@ -8,8 +8,10 @@ export {
   installBootHook as installBootHookScript,
   listProcesses as listProcessesScript,
   parseProcessList,
+  PROCESS_EXIT,
   processLogs as processLogsScript,
   processStatus as processStatusScript,
+  restartProcess as restartProcessScript,
   startProcess as startProcessScript,
   stopProcess as stopProcessScript,
   STRIP_PLATFORM_ENV,
@@ -22,3 +24,5 @@ export {
   type FileListEntry, type ListFilesOptions, type Run, type TextEdit,
 } from './client/files.js';
 export { EDIT_SCRIPT } from './client/edit-script.js';
+/** Quote a value so `sh` takes it literally. */
+export { quote } from './client/shell.js';

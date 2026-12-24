@@ -17,9 +17,27 @@ The pattern: keep one "golden" instance per stack (a Vite + React starter with d
 
 For a versioned, pinned starting point, `POST /v1/instances/{id}/snapshot` ([docs](https://www.agent37.com/docs/agents-api/instances/snapshot.md)) turns an instance's disk into a template revision. That loop is slower than a fork, and see custom-templates.md for building images from a Dockerfile instead.
 
-## Let projects sleep, and put them to sleep yourself
+## Let projects sleep on Agent37's timer
 
-A sleeping instance pays only for its disk and doesn't count toward your awake-memory limit. It wakes on the next exec or preview request in about 1.3-3.2 s. The repo creates instances with auto-sleep after 300 s idle, Agent37's minimum. You can do better: call `instance.sleep()` when a chat turn ends and nobody has the preview open. Avoid stopping instances: a stopped instance doesn't wake on a preview request (`503 wake_failed`), and its processes are gone.
+A sleeping instance pays only for its disk and doesn't count toward your awake-memory limit. It wakes on the next exec or preview request in about 1.3-3.2 s (up to 7 s seen). The repo creates instances with auto-sleep after 300 s idle, Agent37's minimum.
+
+Let that timer decide. It counts exactly what keeps a project in use: every exec, and bytes moving through any of the instance's URLs, so a preview open in a tab your app can't see keeps it awake, and nothing else does. A silent open connection, a running process, `info()` and the instance's own outbound requests don't count ([auto-sleep docs](https://www.agent37.com/docs/agents-api/instance-auto-sleep.md)). Guessing earlier (`instance.sleep()` "when a turn ends and nobody seems to look") saves a few minutes of a small machine and, when the guess is wrong, makes the next viewer wait for a wake. Call `sleep()` when you know: the user closed the project, signed out, or a nightly job tidies up.
+
+Avoid stopping instances: a stopped instance doesn't wake on a preview request (`503 wake_failed`), and its processes are gone.
+
+## Which calls each situation needs
+
+Your app knows which situation it is in, so it never needs to ask the instance first. Every exec is activity and wakes a sleeper; `info()` is neither.
+
+| Situation | Call | Don't |
+| --- | --- | --- |
+| The agent runs a tool, the instance awake or asleep | the exec itself: it wakes a sleeping instance, and the kit starts a stopped one. A running exec keeps it awake: one 420 s command on an instance with a 300 s idle timer finished with the instance `running` at every check | ask `info()` or `start()` first |
+| A reply ended and it used tools | one `runTogether` for the panel (the instance is awake) | ask `info()` first |
+| A reply ended without tools (chat only) | nothing | refresh the panel: that exec would wake it for nothing |
+| The user opens the preview | `ensureProcess` once, then the cached link; the preview's own traffic keeps the instance awake | call either on every render or tab switch |
+| The user opens the files or status panel, no reply running | `info()`; asleep: show the last snapshot marked "asleep" (with a Wake button); awake: one `runTogether` | refresh on a timer |
+| Nobody is looking and no reply runs | nothing: the timer puts it to sleep | poll, or `sleep()` on a guess |
+| The agent left a long job running in the background | the job freezes when the instance falls asleep and resumes on wake. If the turn waits for it, check on it with an exec now and then (each one is activity); if it should finish unattended, raise `idle_timeout_seconds` for that time | expect a background job to keep the instance awake |
 
 ## One turn at a time per project
 

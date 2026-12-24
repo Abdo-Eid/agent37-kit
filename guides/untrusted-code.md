@@ -44,6 +44,7 @@ tr '\0' '\n' < /proc/1/environ | grep TOKEN   # works as the default user
   ```sh
   runuser -u runner -- env -i HOME=/home/runner PATH=/usr/local/bin:/usr/bin:/bin <command>
   ```
+- Keep secrets out of exec. A second user can't read your environment, but it can read the text of any running command: Agent37 runs an exec with the command in its process arguments, and `/proc/<pid>/cmdline` is readable by every user (measured: a second user found a marker in the default user's running exec, eight processes deep). That includes file contents written through exec (`writeFile` over exec sends base64 in the command), so never write a `.env` or a key that way while untrusted code runs. Use the instance's `env` at create, or the kit's file server, which takes its own secret over HTTPS for exactly this reason ([DECISIONS.md](../DECISIONS.md), "The file API").
 - Create the instance with `network: 'deny-all'` when the work doesn't need the internet, or allow a list of domains (`PATCH` the instance's network, up to 100). Previews still work: inbound traffic through the edge isn't affected.
 - One instance per project, never shared between your customers. The default instance type runs under gVisor; `type: 'vm'` is a full VM at a higher price.
 

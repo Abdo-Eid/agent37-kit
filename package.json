@@ -7,7 +7,7 @@
   "type": "module",
   "engines": { "node": ">=22.18.0" },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/write-file-server.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.examples.json",
     "test": "npm run build && node --test test/*.unit.test.mjs",
     "test:live": "npm run build && node --test --test-concurrency=1 test/*.live.test.mjs"

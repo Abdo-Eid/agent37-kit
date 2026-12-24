@@ -10,7 +10,8 @@ import { RETRY_WAITS_MS } from '../dist/client/api.js';
 import {
   ensureProcessScript as ensureProcess, installBootHookScript as installBootHook, listFilesScript, listProcessesScript,
   parseFileList, parseProcessList, processLogsScript as processLogs, processStatusScript as processStatus,
-  startProcessScript as startProcess, stopProcessScript as stopProcess,
+  restartProcessScript as restartProcess, startProcessScript as startProcess, stopProcessScript as stopProcess,
+  PROCESS_EXIT,
 } from '../dist/scripts.js';
 import { gzipSync } from 'node:zlib';
 import { EDIT_SCRIPT } from '../dist/client/edit-script.js';
@@ -27,8 +28,8 @@ test('retries try_again for about a minute in all', () => {
 test('never makes a URL for the browser terminal or the platform ports, before any request', async t => {
   const calls = mock(t);
   const api = new Agent37Api(apiKey);
-  assert.deepEqual([...BLOCKED_PORTS].sort(), [22022, 22023, 7681]);
-  for (const port of [7681, 22022, 22023, 0, 70000]) {
+  assert.deepEqual([...BLOCKED_PORTS].sort((a, b) => a - b), [3737, 7681, 22022, 22023]);
+  for (const port of [3737, 7681, 22022, 22023, 0, 70000]) {
     await assert.rejects(api.signedUrl(id, port, 3600, true), { code: 'INVALID_ARGUMENT' });
     await assert.rejects(api.publicPort(id, port), { code: 'INVALID_ARGUMENT' });
     await assert.rejects(instance().url(port), { code: 'INVALID_ARGUMENT' });
@@ -94,7 +95,8 @@ test('every process script is valid shell, and the boot hook restarts only proce
   const scripts = [
     startProcess('web', 'npm run dev -- --host 0.0.0.0', { cwd: "/home/node/my 'app'", port: 5173, restartOnBoot: true, stripPlatformEnv: true }),
     startProcess('build', 'npm run build', { cwd: '/home/node/project' }, '/var/state'),
-    stopProcess('web'), processStatus('web'), processLogs('web', 20), ensureProcess('web'), installBootHook(),
+    stopProcess('web'), processStatus('web'), processLogs('web', 20), ensureProcess('web'), restartProcess('web'),
+    installBootHook(),
   ];
   for (const script of scripts) {
     const check = spawnSync('sh', ['-n'], { input: script, encoding: 'utf8' });
@@ -125,8 +127,57 @@ test('an instance resolves paths against its working directory and runs commands
   // `cd` on its own line, so every part of `a & b` runs in the folder.
   assert.equal(calls[0].body.command, "cd '/home/node/site' || exit 1\necho hi");
   await box.exec('ls', { cwd: 'sub', timeoutSeconds: 30 });
-  assert.equal(calls[1].body.command, "cd '/home/node/site/sub' || exit 1\nexec timeout -k 5 30 sh -c 'ls'");
+  // With a timeout the command goes through a file, never as one argument.
+  assert.match(calls[1].body.command, /^cd '\/home\/node\/site\/sub' \|\| exit 1\nF=\$\(mktemp\)/);
+  assert.match(calls[1].body.command, /timeout -k 5 30 sh "\$F"/);
+  assert.doesNotMatch(calls[1].body.command, /sh -c/);
   assert.throws(() => box.exec('true', { timeoutSeconds: 0 }), { code: 'INVALID_ARGUMENT' });
+});
+
+test('a command over 128 KB runs with a timeout, and the timeout still applies', { skip: spawnSync('timeout', ['--version']).status !== 0 }, async t => {
+  const calls = mock(t, output, output);
+  const box = instance({ workingDirectory: '/' });
+  const big = `X='${'a'.repeat(200_000)}'; echo "\${#X} $1"`;
+  await box.exec(big, { timeoutSeconds: 30 });
+  await box.exec('sleep 5', { timeoutSeconds: 1 });
+  // Run what would be sent with a local sh (fed on stdin: Windows can't pass 200 KB as one argument;
+  // Agent37 itself splits the command across several arguments). The cd to / is harmless.
+  const run = spawnSync('sh', [], { input: calls[0].body.command, encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), '200000');
+  assert.equal(spawnSync('sh', [], { input: calls[1].body.command }).status, 124);
+});
+
+test('process failures carry codes, and one name runs its jobs in order', async t => {
+  mock(t,
+    { ...output, exit_code: PROCESS_EXIT.unknown, stderr: 'Nothing was started under the name web.' },
+    { ...output, exit_code: PROCESS_EXIT.portTaken, stderr: 'Port 5173 is answered by another program, not by web.' },
+    { ...output, exit_code: 1, stderr: 'The command stopped before port 5173 answered:' },
+    { ...output, stdout: 'started' }, { ...output, stdout: '1700000000' });
+  const box = instance();
+  await assert.rejects(box.ensureProcess('web'), { code: 'NOT_FOUND', details: { process: 'web' } });
+  await assert.rejects(box.restartProcess('web'), { code: 'PORT_IN_USE' });
+  await assert.rejects(box.startProcess('web', 'npm run dev', { port: 5173 }), { code: 'PROCESS_FAILED', message: /stopped before/ });
+
+  // A start and two ensures sent at once: the ensures wait for the start, and share one exec.
+  let active = 0, peak = 0;
+  const request = https.request;
+  t.mock.method(https, 'request', (...args) => {
+    active++; peak = Math.max(peak, active);
+    const req = request(...args);
+    const end = req.end;
+    req.end = data => setTimeout(() => { active--; end(data); }, 10);
+    return req;
+  });
+  const [started, a, b] = await Promise.all([box.startProcess('web', 'npm run dev'), box.ensureProcess('web'), box.ensureProcess('web')]);
+  assert.equal(started, 'started');
+  assert.equal(a, '1700000000');
+  assert.equal(b, a);
+  assert.equal(peak, 1, 'never two process jobs for one name at once');
+});
+
+test('an empty listing parses as no files', () => {
+  assert.deepEqual(parseFileList(''), { entries: [], more: false });
 });
 
 test('allowPorts limits links to a list or a check, before any request', async t => {

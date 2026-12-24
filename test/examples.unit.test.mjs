@@ -11,7 +11,8 @@ test('queued edits, clipped output, and a preview link the model never sees', as
   const link = `https://${id}-5173-secret123.agent37.app/`;
   const calls = mock(t,
     output, output, // two edits of one file, in order
-    { ...output, stdout: 'x'.repeat(50) }, // shell
+    // shell: exit code, sizes of stdout and stderr, and each one's text (start and end when long), base64
+    { ...output, stdout: `0\t50\t0\t${Buffer.from('x'.repeat(10) + '\n…\n' + 'x'.repeat(10)).toString('base64')}\t\n` },
     { ...output, stdout: '1700000000' }, // ensureProcess
     { url: link, expires_at: Math.floor(Date.now() / 1000) + 28800 }, // signed URL
   );
@@ -26,7 +27,10 @@ test('queued edits, clipped output, and a preview link the model never sees', as
   const sent = calls.slice(0, 2).map(c => Buffer.from(c.body.command.match(/^printf %s '([^']+)'/)[1], 'base64').toString());
   assert.deepEqual(sent.map(s => JSON.parse(s)[0].newText), ['two', 'three']);
 
-  assert.match((await tools.shell.execute({ command: 'cat big' }, {})).stdout, /characters cut/);
+  const ran = await tools.shell.execute({ command: 'cat big' }, {});
+  assert.equal(ran.stdout, `${'x'.repeat(10)}\n…\n${'x'.repeat(10)}`);
+  assert.match(ran.note, /All of it is in ~\/\.cache\/agent37-kit\/out\/[0-9a-f-]+\.out \(50 bytes\)/);
+  assert.match(calls[2].body.command, /timeout -k 5 600 sh "\$O\.sh"/, 'the command runs from a file, bounded');
 
   const opened = await tools.open_preview.execute({ port: 5173, path: '/about' }, {});
   assert.equal(opened.opened, `https://${id}-5173-••••••••.agent37.app/about`);
@@ -34,6 +38,13 @@ test('queued edits, clipped output, and a preview link the model never sees', as
   assert.deepEqual(previews, [{ url: `${link}about`, port: 5173, path: '/about' }]);
   assert.match(calls[3].body.command, /server-5173/);
   assert.equal(calls[4].url, `${control}/${id}/signed-url`);
+});
+
+test('a shell command whose wrapper was killed is not reported as a success', async t => {
+  mock(t, { ...output, exit_code: 143, stdout: '', stderr: 'Terminated' });
+  const ran = await builderTools(instance()).shell.execute({ command: 'sleep 999' }, {});
+  assert.equal(ran.exitCode, 143);
+  assert.match(ran.note, /stopped before it finished/);
 });
 
 test('the example refuses paths outside the project, other sites and reserved ports', async t => {
@@ -49,7 +60,7 @@ test('the example refuses paths outside the project, other sites and reserved po
 });
 
 test('open_preview refuses a port start_server did not start', async t => {
-  mock(t, [200, { ...output, exit_code: 1, stderr: 'Nothing was started under the name server-8080.' }]);
+  mock(t, [200, { ...output, exit_code: 3, stderr: 'Nothing was started under the name server-8080.' }]);
   const tools = builderTools(instance());
   await assert.rejects(tools.open_preview.execute({ port: 8080 }, {}), /Nothing was started on port 8080 with start_server/);
 });
