@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Reference code and guides for agents that work inside Agent37 instances, with a Mastra adapter and examples. Not a package: copy what you need.",
-  "license": "MIT",
+  "license": "MIT-0 AND MIT",
   "type": "module",
   "engines": { "node": ">=22.18.0" },
   "scripts": {

@@ -69,14 +69,19 @@ born() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
 running() { [ -f "$D/$N.pid" ] && read -r P T < "$D/$N.pid" && [ -n "$T" ] && [ "$(born "$P")" = "$T" ]; }
 # setsid: its own process group, so it outlives the request (and the hook's timeout) and stops with all its children.
 start() { setsid nohup sh "$D/$N.sh" > "$D/$N.log" 2>&1 < /dev/null & P=$!; echo "$P $(born $P)" > "$D/$N.pid"; }
+# Is anything of the group left? In "cd app && npm run dev" our sh is gone at once, while the server
+# behind it still holds the port for a moment, so a restart waiting on sh alone would find the port taken.
+group() { kill -0 -"$P" 2>/dev/null; }
 stop() {
   if running; then
     kill -TERM -"$P" 2>/dev/null
-    for i in $(seq 50); do running || break; sleep 0.1; done
-    running && kill -KILL -"$P" 2>/dev/null && sleep 0.2
+    for i in $(seq 50); do group || break; sleep 0.1; done
+    group && kill -KILL -"$P" 2>/dev/null && sleep 0.2
   fi
   return 0
 }
+# The end of the log: at most $1 lines and 20 KB, so one endless line can't fill the 512 KB an exec may print.
+log_end() { tail -n "$1" "$D/$N.log" 2>/dev/null | tail -c 20000; }
 `;
 
 // Port checks, for a process with a port (read from <name>.port).
@@ -90,12 +95,12 @@ wait_up() {
   begin=$(date +%s)
   while [ $(( $(date +%s) - begin )) -lt 60 ]; do
     up && return 0
-    running || { sleep 0.5; up && return 0; echo "The command stopped before port $PORT answered:" >&2; tail -n 30 "$D/$N.log" >&2; return 1; }
+    running || { sleep 0.5; up && return 0; echo "The command stopped before port $PORT answered:" >&2; log_end 30 >&2; return 1; }
     [ $(( $(date +%s) - begin )) -ge 3 ] && answers localhost && break # it is up, but only for the instance itself
     sleep 0.3
   done
   if answers localhost; then echo "The server only listens on localhost. Start it with host 0.0.0.0." >&2
-  else echo "Port $PORT did not answer within a minute:" >&2; tail -n 30 "$D/$N.log" >&2; fi
+  else echo "Port $PORT did not answer within a minute:" >&2; log_end 30 >&2; fi
   return 1
 }
 `;
@@ -158,7 +163,7 @@ ${port ? `echo ${port} > "$D/$N.port"` : `rm -f "$D/$N.port"`}
 ${restartOnBoot ? `: > "$D/$N.boot"\n${installBootHook(stateDir)}` : `rm -f "$D/$N.boot"`}
 start
 ${port ? 'wait_up || exit 1' : 'sleep 1; running && echo "(still running)" || echo "(already exited)"'}
-tail -n 15 "$D/$N.log"
+log_end 15
 `;
 }
 
@@ -228,12 +233,12 @@ export function parseProcessList(stdout: string): ProcessEntry[] {
   }).sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** The last `lines` lines of a process's output. */
+/** The last `lines` lines of a process's output, 20 KB at most. */
 export function processLogs(name: string, lines = 100, stateDir = DEFAULT_STATE_DIR): string {
   checkName(name);
   if (!Number.isInteger(lines) || lines < 1) throw new Error('lines must be a positive integer');
   return `${helpers(name, stateDir)}
-tail -n ${lines} "$D/$N.log" 2>/dev/null
+log_end ${lines}
 `;
 }
 

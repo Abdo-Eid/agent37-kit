@@ -8,19 +8,21 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Agent37Error } from '../errors.js';
 
-const control = 'https://api.agent37.com/v1';
-const execution = 'https://sandbox.agent37.app/v1';
+const CONTROL_HOST = 'https://api.agent37.com/v1';
+const EXEC_HOST = 'https://sandbox.agent37.app/v1';
 
+/** Throws unless `id` has the shape of an Agent37 instance ID: ten lowercase letters or digits. */
 export function validateId(id: string): void {
-  if (typeof id !== 'string' || !/^[a-z0-9]{10}$/.test(id)) {
-    throw new Agent37Error('Expected a 10-character Agent37 instance ID', 'INVALID_ARGUMENT');
-  }
+  if (typeof id === 'string' && /^[a-z0-9]{10}$/.test(id)) return;
+  throw new Agent37Error('An Agent37 instance ID is 10 lowercase letters or digits', 'INVALID_ARGUMENT');
 }
 
-type Instance = { id: string; status: string; created?: number };
-export type Output = { exit_code: number; stdout: string; stderr: string; truncated: boolean };
-type Reply = { status: number; body: Record<string, unknown> };
 type Json = Record<string, unknown>;
+/** The part of an instance most calls need. */
+type InstanceRef = { id: string; status: string; created?: number };
+export type Output = { exit_code: number; stdout: string; stderr: string; truncated: boolean };
+/** An HTTP answer with its JSON body (`{}` when the body isn't a JSON object). */
+type Answer = { status: number; body: Json };
 
 /** Who runs an exec: the image's default user, or root. Agent37 accepts nothing else. */
 export type ExecUser = 'default' | 'root';
@@ -146,15 +148,75 @@ export interface ExecOptions {
   allowTruncated?: boolean;
 }
 
-function invalidReply(): never {
-  throw new Agent37Error('Invalid Agent37 response', 'INVALID_RESPONSE');
+function malformed(): never {
+  throw new Agent37Error('Agent37 answered without the documented fields', 'INVALID_RESPONSE');
 }
 
-// Never include raw response bodies, request headers or command text in platform errors.
-function errorCode(body: Json): string {
-  const error = body.error;
-  const code = typeof error === 'object' && error && 'code' in error ? error.code : error;
-  return typeof code === 'string' && /^[a-z_]{1,64}$/.test(code) ? code : 'unknown';
+/**
+ * The error code of a failed answer, `{ error: { code } }` or `{ error: "code" }`,
+ * if it looks like one. Error messages carry only this code and the HTTP
+ * status: a body, a header or a command can hold a secret.
+ */
+function codeOf(body: Json): string {
+  const field = body.error;
+  const raw = field !== null && typeof field === 'object' ? (field as Json).code : field;
+  if (typeof raw !== 'string' || !/^[a-z_]{1,64}$/.test(raw)) return 'unknown';
+  return raw;
+}
+
+/**
+ * A refusal Agent37 sends before doing anything, so the same request can go
+ * again: `try_again` (the instance is waking, falling asleep or changing host,
+ * or over 48 commands run at once) and a wake that failed or timed out.
+ */
+function isRefusal(status: number, code: string): boolean {
+  if (code === 'try_again') return status === 409 || status === 503;
+  return status === 503 && (code === 'wake_failed' || code === 'wake_timeout');
+}
+
+/** The id, status and creation time of an instance answer, checked. */
+function toRef(body: Json): InstanceRef {
+  const { id, status, created } = body;
+  if (typeof id !== 'string' || typeof status !== 'string') malformed();
+  validateId(id);
+  const ref: InstanceRef = { id, status };
+  if (typeof created === 'number') ref.created = created;
+  return ref;
+}
+
+function parseBody(text: string): Json {
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value !== null && typeof value === 'object') return value as Json;
+  } catch {
+    // Not JSON: a proxy's error page, say.
+  }
+  return {};
+}
+
+/**
+ * Send one HTTPS request and read the whole answer, or get `null` when none
+ * came (refused, reset, cut off by `signal`). This uses node:https rather than
+ * fetch because Node's fetch stops waiting for response headers after five
+ * minutes, and an exec can take fifteen.
+ */
+function roundTrip(url: string, method: string, headers: Record<string, string>, payload: string | undefined,
+  signal: AbortSignal): Promise<Answer | null> {
+  return new Promise(settle => {
+    // Called through the module object, so tests can replace https.request.
+    const req = https.request(url, { method, headers, signal }, res => {
+      // Decoded as text as it arrives, so a character split between two chunks stays whole.
+      res.setEncoding('utf8');
+      const parts: string[] = [];
+      res.on('data', (part: string) => parts.push(part));
+      res.on('error', () => settle(null));
+      res.on('end', () => settle({ status: res.statusCode ?? 0, body: parseBody(parts.join('')) }));
+    });
+    req.on('error', () => settle(null));
+    // TCP keep-alive probes, so a quiet 15-minute exec isn't dropped as idle on the way.
+    req.on('socket', socket => socket.setKeepAlive(true, 15_000));
+    req.end(payload);
+  });
 }
 
 function checkName(name: string): void {
@@ -167,82 +229,58 @@ export class Agent37Api {
   readonly #key: string;
 
   constructor(apiKey?: string) {
-    if (!apiKey?.trim()) throw new Agent37Error('Set AGENT37_API_KEY or pass apiKey', 'INVALID_ARGUMENT');
-    this.#key = apiKey.trim();
+    const key = apiKey?.trim();
+    if (!key) throw new Agent37Error('No API key: pass apiKey or set AGENT37_API_KEY', 'INVALID_ARGUMENT');
+    this.#key = key;
   }
 
-  // Node fetch stops waiting for headers after five minutes. Exec can take fifteen.
-  async #request(method: string, path: string, data?: object, signal?: AbortSignal, createKey?: string): Promise<Reply> {
-    const exec = path.endsWith('/exec');
-    const url = (exec ? execution : control) + path;
-    const headers: Record<string, string> = exec
-      ? { 'X-Agent37-Key': this.#key }
-      : { Authorization: `Bearer ${this.#key}` };
+  /**
+   * One API call, sent again while that is safe. Two cases are resent:
+   * - A lost answer (no answer, or an exec's 504). An exec carries a `name`,
+   *   and Agent37 remembers a name while its command runs and for 5 minutes
+   *   after: the same request returns that run's result (waiting while it
+   *   runs) rather than running it again. A create with an `Idempotency-Key`
+   *   returns the same instance. https://www.agent37.com/docs/agents-api/exec.md
+   * - A refusal (`isRefusal`), with the waits in RETRY_WAITS_MS.
+   */
+  async #request(method: string, path: string, data?: object, signal?: AbortSignal, idempotencyKey?: string): Promise<Answer> {
+    const isExec = path.endsWith('/exec');
+    const url = `${isExec ? EXEC_HOST : CONTROL_HOST}${path}`;
+    // The two hosts take the same key in different headers.
+    const headers: Record<string, string> = isExec ? { 'X-Agent37-Key': this.#key } : { Authorization: `Bearer ${this.#key}` };
     if (data) headers['Content-Type'] = 'application/json';
-    if (createKey) headers['Idempotency-Key'] = createKey;
+    if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+    const payload = data ? JSON.stringify(data) : undefined;
+    // Agent37 answers an exec within 900 s (504 after that), everything else much sooner.
+    const limitMs = isExec ? 915_000 : 180_000;
+    const resendable = isExec || idempotencyKey !== undefined;
+    const mayStillRun = isExec ? '. The command may still be running.' : '';
 
-    let replays = 0;
-    for (let attempt = 0; ; attempt++) {
+    let resent = 0;
+    let refusals = 0;
+    for (;;) {
       signal?.throwIfAborted();
-      const deadline = AbortSignal.timeout(exec ? 915_000 : 180_000);
-      const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
-      const reply = await new Promise<Reply>((resolve, reject) => {
-        const req = https.request(url, { method, headers, signal: bounded }, res => {
-          let raw = '';
-          res.setEncoding('utf8');
-          res.on('data', chunk => { raw += chunk; });
-          res.on('error', reject);
-          res.on('end', () => {
-            const status = res.statusCode!;
-            let body;
-            try { body = JSON.parse(raw); } catch { /* A proxy may return a non-JSON error. */ }
-            resolve({ status, body: body && typeof body === 'object' ? body : {} });
-          });
-        });
-        req.on('error', reject);
-        req.on('socket', socket => socket.setKeepAlive(true, 15_000));
-        req.end(data && JSON.stringify(data));
-      }).catch(() => {
-        signal?.throwIfAborted();
-        return null;
-      });
+      const timeout = AbortSignal.timeout(limitMs);
+      const answer = await roundTrip(url, method, headers, payload, signal ? AbortSignal.any([signal, timeout]) : timeout);
+      if (answer === null) signal?.throwIfAborted();
 
-      // An exec carries a `name`, and Agent37 remembers a name while its command
-      // runs and for 5 minutes after: the identical request returns that run's
-      // result (waiting if it is still running) instead of running it again.
-      // So a dropped connection or a 504 is resent, never answered blindly.
-      // https://www.agent37.com/docs/agents-api/exec.md
-      // A create with an Idempotency-Key is safe to resend too: the same key returns the same instance.
-      if (!reply || (exec && reply.status === 504)) {
-        if ((exec || createKey) && replays < MAX_EXEC_REPLAYS) {
-          replays++;
-          await delay(1000, undefined, { signal });
-          continue;
-        }
-        if (!reply) {
-          throw new Agent37Error(
-            `Agent37 ${method} ${path} connection failed` + (exec ? '. The command may still be running.' : ''),
-            'CONNECTION_FAILED',
-          );
-        }
+      const lost = answer === null || (isExec && answer.status === 504);
+      if (lost && resendable && resent < MAX_EXEC_REPLAYS) {
+        resent++;
+        await delay(1000, undefined, { signal });
+        continue;
       }
+      if (answer === null) throw new Agent37Error(`Agent37 ${method} ${path}: no answer (connection failed)${mayStillRun}`, 'CONNECTION_FAILED');
+      if (answer.status >= 200 && answer.status < 300) return answer;
 
-      const { status, body } = reply;
-      if (status >= 200 && status < 300) return reply;
-      const code = errorCode(body);
-      // Refusals before anything happened are safe to repeat: `try_again` (waking,
-      // falling asleep, moving host, or over 48 commands at once) and a failed wake.
-      const wait = RETRY_WAITS_MS[attempt];
-      const refused = ((status === 409 || status === 503) && code === 'try_again') ||
-        (status === 503 && (code === 'wake_failed' || code === 'wake_timeout'));
-      if (refused && wait !== undefined) {
-        await delay(wait, undefined, { signal });
+      const code = codeOf(answer.body);
+      if (isRefusal(answer.status, code) && refusals < RETRY_WAITS_MS.length) {
+        await delay(RETRY_WAITS_MS[refusals++]!, undefined, { signal });
         continue;
       }
       throw new Agent37Error(
-        `Agent37 ${method} ${path} failed (HTTP ${status}, ${code})` +
-        (exec && status === 504 ? '. The command may still be running.' : ''),
-        'API_ERROR', { status, code },
+        `Agent37 ${method} ${path} failed (HTTP ${answer.status}, ${code})${answer.status === 504 ? mayStillRun : ''}`,
+        'API_ERROR', { status: answer.status, code },
       );
     }
   }
@@ -254,28 +292,27 @@ export class Agent37Api {
   // ---- instances: https://www.agent37.com/docs/agents-api/instances.md ----
 
   /** Create (`{ key, body }`, with `key` as the Idempotency-Key) or look up an instance: its id and status. */
-  async instance(target: string | { key: string; body: object }): Promise<Instance> {
-    const { body } = typeof target === 'string'
-      ? await this.#request('GET', `/instances/${target}`)
-      : await this.#request('POST', '/instances', target.body, undefined, target.key);
-    if (typeof body.id !== 'string' || typeof body.status !== 'string') invalidReply();
-    if (typeof target === 'string' && body.id !== target) invalidReply();
-    validateId(body.id);
-    return { id: body.id, status: body.status, created: typeof body.created === 'number' ? body.created : undefined };
+  async instance(target: string | { key: string; body: object }): Promise<InstanceRef> {
+    if (typeof target !== 'string') {
+      return toRef((await this.#request('POST', '/instances', target.body, undefined, target.key)).body);
+    }
+    const ref = toRef((await this.#request('GET', `/instances/${target}`)).body);
+    if (ref.id !== target) malformed();
+    return ref;
   }
 
   /** The whole instance object. */
   async get(id: string): Promise<InstanceInfo> {
     validateId(id);
     const body = await this.#json<InstanceInfo>('GET', `/instances/${id}`);
-    if (body.id !== id) invalidReply();
+    if (body.id !== id) malformed();
     return body;
   }
 
   /** Every instance in the workspace, newest first. Filter by `metadata` here: the API has no filter. */
   async list(filter: { metadata?: Record<string, string> } = {}): Promise<InstanceInfo[]> {
     const { data } = await this.#json<{ data?: InstanceInfo[] }>('GET', '/instances');
-    if (!Array.isArray(data)) invalidReply();
+    if (!Array.isArray(data)) malformed();
     const wanted = Object.entries(filter.metadata ?? {});
     return data.filter(i => wanted.every(([k, v]) => i.metadata?.[k] === v));
   }
@@ -290,9 +327,9 @@ export class Agent37Api {
   /** Start, stop, restart or put to sleep. Returns the new status. */
   async transition(id: string, action: 'start' | 'stop' | 'sleep' | 'restart'): Promise<string> {
     validateId(id);
-    const { body } = await this.#request('POST', `/instances/${id}/${action}`);
-    if (body.id !== id || typeof body.status !== 'string') invalidReply();
-    return body.status;
+    const ref = toRef((await this.#request('POST', `/instances/${id}/${action}`)).body);
+    if (ref.id !== id) malformed();
+    return ref.status;
   }
 
   /**
@@ -320,12 +357,9 @@ export class Agent37Api {
    * own ID, URLs and budget. `body` takes create options to change (`name`,
    * `metadata`, `resources`, `auto_sleep`, …). https://www.agent37.com/docs/agents-api/instances/fork.md
    */
-  async fork(id: string, body: object = {}): Promise<Instance> {
+  async fork(id: string, body: object = {}): Promise<InstanceRef> {
     validateId(id);
-    const { body: reply } = await this.#request('POST', `/instances/${id}/fork`, body);
-    if (typeof reply.id !== 'string' || typeof reply.status !== 'string') invalidReply();
-    validateId(reply.id);
-    return { id: reply.id, status: reply.status, created: typeof reply.created === 'number' ? reply.created : undefined };
+    return toRef((await this.#request('POST', `/instances/${id}/fork`, body)).body);
   }
 
   /**
@@ -344,9 +378,10 @@ export class Agent37Api {
    * until it runs. `status` is the one a create or lookup just returned.
    */
   async waitUntilRunning(id: string, status: string, signal?: AbortSignal): Promise<void> {
-    let state = status;
-    if (state === 'sleeping' || state === 'stopped') state = await this.transition(id, 'start');
-    for (let i = 0; i < 120 && ['provisioning', 'starting', 'waking', 'restarting', 'updating'].includes(state); i++) {
+    const onTheWay = new Set(['provisioning', 'starting', 'waking', 'restarting', 'updating']);
+    let state = status === 'sleeping' || status === 'stopped' ? await this.transition(id, 'start') : status;
+    // Look once a second, for two minutes at most.
+    for (let seconds = 0; seconds < 120 && onTheWay.has(state); seconds++) {
       await delay(1000, undefined, { signal });
       state = (await this.instance(id)).status;
     }
@@ -356,13 +391,15 @@ export class Agent37Api {
   /** Delete an instance and its disk. An instance that is already gone counts as deleted. */
   async delete(id: string): Promise<void> {
     validateId(id);
+    let answer: Answer;
     try {
-      const { body } = await this.#request('DELETE', `/instances/${id}`);
-      if (body.id !== id || body.deleted !== true) invalidReply();
+      answer = await this.#request('DELETE', `/instances/${id}`);
     } catch (error) {
-      if (error instanceof Agent37Error && error.details?.status === 404 && error.details.code === 'not_found') return;
+      const gone = error instanceof Agent37Error && error.details?.status === 404 && error.details.code === 'not_found';
+      if (gone) return;
       throw error;
     }
+    if (answer.body.id !== id || answer.body.deleted !== true) malformed();
   }
 
   // ---- commands: https://www.agent37.com/docs/agents-api/exec.md ----
@@ -378,9 +415,9 @@ export class Agent37Api {
   async exec(id: string, command: string, options: ExecOptions = {}): Promise<Output> {
     const { signal, user = 'default', allowTruncated = false } = options;
     const request = { command, name: randomUUID(), ...(user === 'root' && { user: 'root' }) };
-    let reply: Reply;
+    let answer: Answer;
     try {
-      reply = await this.#request('POST', `/instances/${id}/exec`, request, signal);
+      answer = await this.#request('POST', `/instances/${id}/exec`, request, signal);
     } catch (error) {
       // A stopped instance (unlike a sleeping one) refuses exec with 400 before
       // running anything: start it and send the command again.
@@ -388,15 +425,16 @@ export class Agent37Api {
       const { status } = await this.instance(id);
       if (status !== 'stopped') throw error;
       await this.waitUntilRunning(id, status, signal);
-      reply = await this.#request('POST', `/instances/${id}/exec`, request, signal);
+      answer = await this.#request('POST', `/instances/${id}/exec`, request, signal);
     }
-    const { body } = reply;
-    if (!Number.isInteger(body.exit_code) || typeof body.stdout !== 'string' ||
-        typeof body.stderr !== 'string' || typeof body.truncated !== 'boolean') invalidReply();
-    if (body.truncated && !allowTruncated) {
+    const out = answer.body;
+    const shaped = Number.isInteger(out.exit_code) && typeof out.stdout === 'string' &&
+      typeof out.stderr === 'string' && typeof out.truncated === 'boolean';
+    if (!shaped) malformed();
+    if (out.truncated && !allowTruncated) {
       throw new Agent37Error('Agent37 truncated stdout or stderr at 512 KB. Redirect large output to a file.', 'OUTPUT_TRUNCATED');
     }
-    return body as Output;
+    return out as Output;
   }
 
   // ---- links: https://www.agent37.com/docs/agents-api/urls.md ----
@@ -411,7 +449,7 @@ export class Agent37Api {
     checkPreviewPort(port);
     const { body } = await this.#request('POST', `/instances/${id}/signed-url`,
       { port, ttl_seconds: ttlSeconds, ...(embed && { embed: true }) });
-    if (typeof body.url !== 'string' || !body.url.startsWith('https://')) invalidReply();
+    if (typeof body.url !== 'string' || !body.url.startsWith('https://')) malformed();
     const expires = typeof body.expires_at === 'number' ? new Date(body.expires_at * 1000) : undefined;
     return { url: body.url, ...(expires && { expiresAt: expires }) };
   }
@@ -424,13 +462,13 @@ export class Agent37Api {
     checkPreviewPort(port);
     try {
       const { body } = await this.#request('POST', `/instances/${id}/public-ports`, { port, ...(prefix && { prefix }) });
-      if (typeof body.url !== 'string') invalidReply();
+      if (typeof body.url !== 'string') malformed();
       return { url: body.url };
     } catch (error) {
       // One URL per port: an existing entry (made by an earlier process) is reused as it is.
       if (!(error instanceof Agent37Error) || error.details?.code !== 'public_port_exists') throw error;
       const entry = (await this.publicPorts(id)).find(p => p.port === port);
-      if (typeof entry?.url !== 'string') invalidReply();
+      if (typeof entry?.url !== 'string') malformed();
       return { url: entry.url };
     }
   }
@@ -438,7 +476,7 @@ export class Agent37Api {
   async publicPorts(id: string): Promise<InstanceInfo['public_ports']> {
     const body = await this.#json<Json>('GET', `/instances/${id}/public-ports`);
     const list = Array.isArray(body.data) ? body.data : Array.isArray(body.public_ports) ? body.public_ports : null;
-    if (!list) invalidReply();
+    if (!list) malformed();
     return list as InstanceInfo['public_ports'];
   }
 
@@ -504,7 +542,7 @@ export class Agent37Api {
   /** System templates first, then your workspace's, by name. */
   async templates(): Promise<TemplateInfo[]> {
     const { data } = await this.#json<{ data?: TemplateInfo[] }>('GET', '/templates');
-    if (!Array.isArray(data)) invalidReply();
+    if (!Array.isArray(data)) malformed();
     return data;
   }
 
@@ -553,7 +591,7 @@ export class Agent37Api {
       ...(options.defaultPort && { default_port: options.defaultPort }),
       ...(options.description && { description: options.description }),
     }, signal);
-    if (typeof build.id !== 'string' || typeof build.upload_url !== 'string') invalidReply();
+    if (typeof build.id !== 'string' || typeof build.upload_url !== 'string') malformed();
     const put = await fetch(build.upload_url, {
       method: 'PUT', body: new Uint8Array(context), headers: { 'Content-Type': 'application/gzip' }, signal,
     });
@@ -574,7 +612,7 @@ export class Agent37Api {
       }
     }
     const template = await this.template(name);
-    if (!template) invalidReply();
+    if (!template) malformed();
     return template;
   }
 }

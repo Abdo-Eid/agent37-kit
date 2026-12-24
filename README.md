@@ -8,11 +8,13 @@ It is a reference, not a package: there is nothing to install. Read the guides, 
 
 ## Use it in your project
 
-Copy the folders you need into your project, for example as `lib/agent37/`:
+Copy the files you need into any folder of your project; this README uses `lib/agent37/`. The files import each other by relative path, so keep them in the same places relative to one another: `instance.ts` and `errors.ts` side by side, with `client/` next to them.
 
-- `src/errors.ts`, `src/instance.ts` and `src/client/`: the base. Node.js 22.18 or newer, no dependencies.
-- `src/mastra/`: the Mastra adapter. Needs `@mastra/core`.
+- `src/errors.ts`, `src/instance.ts` and `src/client/`: the base. Node.js 22.18 or newer, no dependencies. MIT No Attribution: you don't need to copy a license file or keep a notice.
+- `src/mastra/`: the Mastra adapter. Needs `@mastra/core`. It contains code from Agent37's example and is MIT, so keep its `LICENSE` file with it.
 - `src/scripts.ts`: only if you want the shell scripts behind the classes, to compose your own views.
+
+From then on the copy is your code: rename, trim and change it as you like.
 
 Your Agent37 API key goes in `AGENT37_API_KEY`, on your server only. Then:
 
@@ -119,4 +121,4 @@ test/                unit tests (mocked API) and live tests
 
 ## License
 
-MIT. Code derived from `mastra-agent37` keeps Agent37's copyright notice (see LICENSE).
+Everything except `src/mastra/` and `test/` is [MIT No Attribution](LICENSE): copy it with no notice. `src/mastra/` and `test/` contain code from Agent37's `mastra-agent37` and are MIT, with Agent37's copyright notice in their own `LICENSE` files.
