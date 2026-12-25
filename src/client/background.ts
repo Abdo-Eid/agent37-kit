@@ -19,10 +19,7 @@
 // as the default user on every boot; `restartOnBoot` adds one line there that
 // starts every process marked `.boot`.
 import { Agent37Error } from '../errors.js';
-import { quote } from './shell.js';
-
-/** Prefixes of the variables Agent37 puts in every instance's environment. */
-export const PLATFORM_ENV_PREFIXES = ['AGENT37_', 'OPENCLAW_'] as const;
+import { STRIP_PLATFORM_ENV, quote } from './shell.js';
 
 /** Where process files live by default, relative to the user's home. */
 export const DEFAULT_STATE_DIR = '.agent37-kit';
@@ -47,10 +44,6 @@ export interface StartProcessOptions {
    */
   stripPlatformEnv?: boolean;
 }
-
-/** Shell that unsets every `AGENT37_*` and `OPENCLAW_*` variable in the current shell. */
-export const STRIP_PLATFORM_ENV = `for v in $(env | sed -n 's/^\\(${
-  PLATFORM_ENV_PREFIXES.map(p => `${p}[A-Za-z0-9_]*`).join('\\|')}\\)=.*/\\1/p'); do unset "$v"; done`;
 
 function invalid(message: string): never {
   throw new Agent37Error(message, 'INVALID_ARGUMENT');

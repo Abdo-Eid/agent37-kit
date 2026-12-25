@@ -15,8 +15,8 @@
 //   GET /v1/files/archive?path=&skip= a folder as .tar.gz; a failed archive breaks the connection
 //
 // It is kept as text, like EDIT_SCRIPT: the kit writes it to an instance
-// (fileApi 'install'), and templates/builder/file-server.cjs is a generated
-// copy for images (fileApi 'baked'). Plain JavaScript for Node 18.15 or newer,
+// (fileServer({ mode: 'install' }) in file-api.ts), and templates/builder/file-server.cjs
+// is a generated copy for images (mode 'baked'). Plain JavaScript for Node 18.15 or newer,
 // built-ins only, and no backticks or dollar-brace in it (it lives in a template literal).
 //
 // Settings (environment): KIT_FILES_PORT (3737), KIT_FILES_HOST (0.0.0.0),

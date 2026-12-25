@@ -21,7 +21,7 @@ import { posix } from 'node:path';
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 import { Agent37Error, Agent37Instance, isPreviewPort } from '../../dist/index.js';
-import { quote } from '../../dist/scripts.js';
+import { parseJobReports, quote, runJobScript } from '../../dist/scripts.js';
 
 export interface BuilderToolsOptions {
   /** Absolute project folder. Paths outside it are refused. Default: the instance's working directory. */
@@ -62,54 +62,70 @@ export function builderTools(instance: Agent37Instance, options: BuilderToolsOpt
   const appPort = z.number().int().min(1024).max(65535).refine(isPreviewPort, 'This port is reserved; use another, e.g. 5173');
 
   // The limits stay out of the description: the tool handles them, and says what to do only when
-  // one is hit (DECISIONS.md, "Limits live in the tools"). Output goes to files on the instance;
-  // the model gets it whole when it is short, and its start, its end and the file's path when not.
-  const half = Math.floor(maxOutput / 2);
+  // one is hit (DECISIONS.md, "Limits live in the tools"). Every command runs as a job
+  // (src/client/jobs.ts): detached, with its output in files on the instance. The model gets the
+  // output whole when it is short, and its start, its end and the file's path when not. A command
+  // still running after a minute, or one that opened a port, goes on in the background and the
+  // answer says so, so nothing stalls the turn. Jobs left in the background are reported, once
+  // they end, with the next command's answer.
+  const background = new Set<string>();
   const shell = createTool({
     id: 'shell',
     description:
-      'Run a shell command in the project folder on the project\'s Linux computer and wait for it to finish. ' +
+      'Run a shell command in the project folder on the project\'s Linux computer. ' +
       'Use it to look around and read files ("ls -la", "cat index.html", "rg -n title"), install packages and run builds. ' +
       'Change files with edit_file and write_file, not with this tool. Nobody can answer a question a command asks, ' +
-      'so pass every choice as an option. For a server, use start_server.',
-    inputSchema: z.object({ command: z.string().min(1).describe('The shell command. Each call starts in the project folder') }),
-    execute: async ({ command }) => {
+      'so pass every choice as an option. A command that keeps running goes on in the background, and the answer says how to ' +
+      'read its output or stop it. For a server the user should see in the preview, use start_server.',
+    inputSchema: z.object({
+      command: z.string().min(1).describe('The shell command. Each call starts in the project folder'),
+      background: z.boolean().optional().describe('Start it and answer right away, without waiting for it to end'),
+    }),
+    execute: async ({ command, background: inBackground }) => {
       const id = randomUUID();
-      const script = `${command}\n`;
-      // A command too big to travel inside one exec (1 MB, measured as sent: quoted, then
-      // JSON-escaped) goes up as a file first, staged in the project folder under a hidden name.
-      const quoted = quote(script);
-      const inline = Buffer.byteLength(JSON.stringify(quoted)) < 600_000;
-      const staged = `${folder}/.agent37-${id}.sh`;
-      if (!inline) await instance.writeFile(staged, script);
-      const report = [
-        `O="$HOME/.cache/agent37-kit/out/${id}"; mkdir -p "\${O%/*}"`,
-        // Saved output doesn't pile up: older than a day goes, and at most the 20 newest stay.
-        'find "${O%/*}" -type f -mmin +1440 -delete 2>/dev/null; ls -t "${O%/*}" | tail -n +21 | sed "s|^|${O%/*}/|" | xargs -r rm -f',
-        inline ? `printf '%s' ${quoted} > "$O.sh"` : `mv -f -- ${quote(staged)} "$O.sh"`,
-        // Bounded, so a command that never ends (a dev server started here) can't hold the turn.
-        'timeout -k 5 600 sh "$O.sh" > "$O.out" 2> "$O.err" < /dev/null; C=$?; rm -f "$O.sh"',
-        `part() { if [ "$2" -le ${maxOutput} ]; then base64 -w0 "$1"; else { head -c ${half} "$1"; printf '\\n…\\n'; tail -c ${half} "$1"; } | base64 -w0; fi; }`,
-        'S1=$(wc -c < "$O.out"); S2=$(wc -c < "$O.err")',
-        `printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$C" "$S1" "$S2" "$(part "$O.out" $S1)" "$(part "$O.err" $S2)"`,
-        `[ "$S1" -le ${maxOutput} ] && rm -f "$O.out"; [ "$S2" -le ${maxOutput} ] && rm -f "$O.err"; true`,
-      ].join('\n');
-      const out = await instance.exec(report, { cwd: folder });
-      const [code = '', size1 = '0', size2 = '0', b1 = '', b2 = ''] = out.stdout.trim().split('\t');
-      // No report line: the wrapper itself was stopped (killed, out of memory). Never call that a success.
-      if (!/^\d+$/.test(code)) {
-        return { exitCode: out.exit_code || 1, stdout: '', stderr: clip(out.stderr), note: 'The command was stopped before it finished; its output is lost.' };
+      // The command travels as base64, so its words never appear in a process's command line:
+      // `pkill -f vite` would otherwise match the command running it and kill it too. (Base64
+      // hides nothing from a reader; secrets still don't belong in commands.) A command too big
+      // for one exec (1 MB) goes up as a file first, staged in the project folder under a hidden name.
+      let script = command;
+      if (Buffer.byteLength(command) * 4 / 3 >= 600_000) {
+        const staged = `${folder}/.agent37-${id}.sh`;
+        await instance.writeFile(staged, `${command}\n`);
+        script = `sh ${quote(staged)}; c=$?; rm -f ${quote(staged)}; exit $c`;
       }
-      const text = (b64: string) => Buffer.from(b64, 'base64').toString('utf8');
-      const saved = [[Number(size1), 'out'], [Number(size2), 'err']]
-        .filter(([size]) => (size as number) > maxOutput)
-        .map(([size, kind]) => `~/.cache/agent37-kit/out/${id}.${kind} (${size} bytes)`);
-      const exitCode = Number(code);
-      const notes = [
-        ...(exitCode === 124 ? ['Stopped after 10 minutes. Use start_server for anything that keeps running.'] : []),
-        ...(saved.length ? [`The output was long; the middle is left out here. All of it is in ${saved.join(' and ')}: read parts with sed -n or rg.`] : []),
-      ];
-      return { exitCode, stdout: text(b1), stderr: text(b2) || clip(out.stderr), ...(notes.length && { note: notes.join(' ') }) };
+      const out = await instance.exec(runJobScript({
+        id, command: script, cwd: folder, waitSeconds: inBackground ? 0 : 60, maxOutput, alsoReport: [...background],
+      }), { cwd: '/' });
+      const [job, ...others] = parseJobReports(out.stdout);
+      // No report: the exec itself failed before the job started. Never call that a success.
+      if (!job) return { exitCode: out.exit_code || 1, stdout: '', stderr: clip(out.stderr), note: 'The command could not be started.' };
+      const notes: string[] = [];
+      const files = job.stdoutFile.replace(/^(\/home\/[^/]+|\/root)\//, '~/');
+      const stop = job.pid ? ` Stop it with: kill -- -${job.pid}` : '';
+      if (job.state === 'running') {
+        background.add(id);
+        const why = job.handedOff === 'port' ? `it started a server on port ${job.ports.join(', ')}, so it`
+          : job.handedOff === 'background' ? 'it' : 'it was still running after a minute, so it';
+        notes.push(`${why[0]!.toUpperCase()}${why.slice(1)} goes on in the background (job ${id}). ` +
+          `Its output so far is above; all of it goes to ${files} and its errors to ${files.replace(/\.out$/, '.err')}.${stop}`);
+      } else if (job.state === 'gone') {
+        notes.push('The command was stopped before it finished; its output so far is above.');
+      } else if (job.stdoutBytes > maxOutput || job.stderrBytes > maxOutput) {
+        notes.push(`The output was long; the middle is left out here. All of it is in ${files} (${job.stdoutBytes} bytes) ` +
+          `and ${files.replace(/\.out$/, '.err')} (${job.stderrBytes} bytes): read parts with sed -n or rg.`);
+      }
+      for (const other of others) {
+        if (other.state === 'running') continue;
+        background.delete(other.id);
+        notes.push(other.state === 'finished'
+          ? `Background job ${other.id} finished with exit code ${other.exitCode}.`
+          : `Background job ${other.id} stopped without an exit code.`);
+      }
+      return {
+        exitCode: job.state === 'finished' ? job.exitCode! : null,
+        stdout: job.stdout, stderr: job.stderr || clip(out.stderr),
+        ...(notes.length && { note: notes.join(' ') }),
+      };
     },
   });
 

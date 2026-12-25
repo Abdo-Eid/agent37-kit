@@ -21,7 +21,7 @@ run_hooks() {
 # The kit's file server on port 3737, before the hooks start any app code. Started again
 # a second after a crash, every 30 s while the port is taken (exit 3), never for bad
 # settings (2) or an old Node (4). Paths it serves stay under /home/node. It waits for
-# its secret, which the backend sends over HTTPS (Agent37Instance.setupFileApi).
+# its secret, which the backend sends over HTTPS (FileServer.setup in src/client/file-api.ts).
 KIT="${HOME}/.agent37-kit"
 mkdir -p "${KIT}" && chmod 700 "${KIT}"
 (

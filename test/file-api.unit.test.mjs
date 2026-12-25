@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Agent37Api, Agent37Instance, FILE_SERVER, FILE_SERVER_VERSION, deriveFileSecret, signRequest } from '../dist/index.js';
+import { Agent37Api, Agent37Instance, FILE_SERVER, FILE_SERVER_VERSION, deriveFileSecret, fileServer, signRequest } from '../dist/index.js';
 import { mock, output } from './mock.mjs';
 
 const master = 'unit-test-master-secret';
@@ -30,7 +30,8 @@ test('secrets are derived per instance, and a signature covers method, path, tim
   assert.match(signRequest(a, 'GET', '/v1/files/kit', undefined, at), /^Kit-HMAC ts=1800000000, sig=[A-Za-z0-9_-]{43}$/);
   assert.notEqual(signRequest(a, 'GET', '/x', undefined, at), signRequest(a, 'PUT', '/x', undefined, at));
   assert.notEqual(signRequest(a, 'PUT', '/x', 'aa', at), signRequest(a, 'PUT', '/x', 'bb', at));
-  assert.throws(() => new Agent37Instance({ api: new Agent37Api('k'), id: 'aaaaaaaaaa', fileApi: 'baked' }), { code: 'INVALID_ARGUMENT' });
+  assert.throws(() => fileServer({ mode: 'baked' }), { code: 'INVALID_ARGUMENT' }, 'no secret and no master');
+  assert.throws(() => fileServer({ mode: 'on', secret: () => 'x' }), { code: 'INVALID_ARGUMENT' });
 });
 
 // The server takes Linux paths. On Windows the folder goes on the current drive's root, so a
@@ -66,8 +67,8 @@ async function startServer(t, env = {}) {
 }
 
 const boxFor = (url, id) => new Agent37Instance({
-  api: new Agent37Api('unit-test-only'), id, fileApi: 'baked', fileApiUrl: url,
-  fileSecret: instanceId => deriveFileSecret(master, instanceId),
+  api: new Agent37Api('unit-test-only'), id,
+  files: fileServer({ mode: 'baked', url, secret: instanceId => deriveFileSecret(master, instanceId) }),
 });
 
 // What the claim exec does on an instance, done here (the exec itself is mocked).
@@ -78,7 +79,7 @@ function claim(server, secret) {
 
 async function setUp(server, id) {
   claim(server, deriveFileSecret(master, id));
-  return boxFor(server.url, id).setupFileApi();
+  return boxFor(server.url, id).files.setup();
 }
 
 // A raw signed request, to test what the client never sends.
@@ -115,9 +116,9 @@ test('the file server takes its secret once, then serves signed reads and whole 
   const remote = server.remote('site', 'index.html');
 
   const calls = mock(t, output);
-  assert.deepEqual(await box.fileApiStatus(), { state: 'not_ready', version });
+  assert.deepEqual(await box.files.status(), { state: 'not_ready', version });
   claim(server, deriveFileSecret(master, 'aaaaaaaaaa'));
-  assert.deepEqual(await box.setupFileApi(), { state: 'ready', version });
+  assert.deepEqual(await box.files.setup(), { state: 'ready', version });
   assert.match(calls[0].body.command, /file-claim/, 'one exec writes the claim');
   assert.ok(!calls[0].body.command.includes(deriveFileSecret(master, 'aaaaaaaaaa')), 'the secret itself is never in an exec');
   assert.equal(existsSync(join(server.dir, 'state', 'file-claim')), false, 'a claim is used up');
@@ -156,7 +157,7 @@ test('the file server takes its secret once, then serves signed reads and whole 
   assert.equal((await raw(server.url, 'PUT', '/v1/files/secret', { body: takeover })).body.error.code, 'kit_unclaimed');
   claim(server, 'y'.repeat(40));
   assert.equal((await raw(server.url, 'PUT', '/v1/files/secret', { body: takeover })).body.error.code, 'kit_unclaimed');
-  assert.deepEqual(await box.fileApiStatus(), { state: 'ready', version }, 'the secret is unchanged');
+  assert.deepEqual(await box.files.status(), { state: 'ready', version }, 'the secret is unchanged');
   assert.equal(server.errors(), '');
 });
 
@@ -164,7 +165,7 @@ test('a server with no secret yet takes none without a claim', async t => {
   const server = await startServer(t);
   const body = Buffer.from(JSON.stringify({ secret: 'x'.repeat(40) }));
   assert.equal((await raw(server.url, 'PUT', '/v1/files/secret', { body })).body.error.code, 'kit_unclaimed');
-  assert.deepEqual(await boxFor(server.url, 'aaaaaaaaaa').fileApiStatus(), { state: 'not_ready', version });
+  assert.deepEqual(await boxFor(server.url, 'aaaaaaaaaa').files.status(), { state: 'not_ready', version });
 });
 
 test('a wrong secret leaves the claim, and sending the stored secret again succeeds', async t => {
@@ -180,7 +181,7 @@ test('a wrong secret leaves the claim, and sending the stored secret again succe
   assert.equal(existsSync(claimFile), false, 'a matching secret uses it');
   assert.equal((await raw(server.url, 'PUT', '/v1/files/secret', { body: right })).status, 200, 'a resend after a lost answer');
   assert.equal((await raw(server.url, 'PUT', '/v1/files/secret', { body: wrong })).body.error.code, 'kit_unclaimed');
-  assert.deepEqual(await boxFor(server.url, 'aaaaaaaaaa').fileApiStatus(), { state: 'ready', version });
+  assert.deepEqual(await boxFor(server.url, 'aaaaaaaaaa').files.status(), { state: 'ready', version });
 });
 
 test('an upload\'s signature lasts longer by its size, a read\'s does not', async t => {
@@ -231,14 +232,14 @@ test('a fork starts with its parent\'s secret and gets its own through a new cla
   const server = await startServer(t);
   mock(t, output, output);
   await setUp(server, 'aaaaaaaaaa');
-  assert.deepEqual(await boxFor(server.url, 'bbbbbbbbbb').fileApiStatus(), { state: 'not_ready', version });
+  assert.deepEqual(await boxFor(server.url, 'bbbbbbbbbb').files.status(), { state: 'not_ready', version });
   assert.deepEqual(await setUp(server, 'bbbbbbbbbb'), { state: 'ready', version });
-  assert.deepEqual(await boxFor(server.url, 'aaaaaaaaaa').fileApiStatus(), { state: 'not_ready', version });
+  assert.deepEqual(await boxFor(server.url, 'aaaaaaaaaa').files.status(), { state: 'not_ready', version });
 });
 
 test('the file API refuses to run as root', async () => {
-  const box = new Agent37Instance({ api: new Agent37Api('k'), id: 'aaaaaaaaaa', user: 'root', fileApi: 'baked', fileSecret: () => 'x' });
-  await assert.rejects(box.setupFileApi(), { code: 'INVALID_ARGUMENT' });
+  const box = new Agent37Instance({ api: new Agent37Api('k'), id: 'aaaaaaaaaa', user: 'root', files: fileServer({ mode: 'baked', secret: () => 'x' }) });
+  await assert.rejects(box.files.setup(), { code: 'INVALID_ARGUMENT' });
 });
 
 test('the server refuses its own state, relative paths, and folders as files', async t => {

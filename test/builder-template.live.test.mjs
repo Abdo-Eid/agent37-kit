@@ -1,12 +1,12 @@
 // Cloud-builds templates/builder (the kit's file server baked in, a `runner`
-// user, no web terminal) and checks it on a real instance with fileApi
-// 'baked'. Set LIVE_BUILD=1 to run it (a build takes a few minutes). Creates
+// user, no web terminal) and checks it on a real instance with
+// fileServer({ mode: 'baked' }). Set LIVE_BUILD=1 to run it (a build takes a few minutes). Creates
 // one template and one instance and deletes both.
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { Agent37Api, Agent37Instance, FILE_SERVER_VERSION, deriveFileSecret, packFolder } from '../dist/index.js';
+import { Agent37Api, Agent37Instance, FILE_SERVER_VERSION, deriveFileSecret, fileServer, packFolder } from '../dist/index.js';
 import { quote } from '../dist/scripts.js';
 
 const master = randomBytes(24).toString('base64url');
@@ -34,9 +34,12 @@ test('the builder template runs the file server, and runner can\'t use it', { sk
       assert.notEqual(claim.exit_code, 0, 'runner can\'t write a claim either');
     });
 
-    box = new Agent37Instance({ id, api, workingDirectory: '/home/node/site', fileApi: 'baked', fileSecret: instanceId => deriveFileSecret(master, instanceId) });
+    box = new Agent37Instance({
+      id, api, workingDirectory: '/home/node/site',
+      files: fileServer({ mode: 'baked', secret: instanceId => deriveFileSecret(master, instanceId) }),
+    });
     await t.test('the server is up from boot and takes the secret over HTTPS', async () => {
-      assert.deepEqual(await box.setupFileApi(), { state: 'ready', version: FILE_SERVER_VERSION });
+      assert.deepEqual(await box.files.setup(), { state: 'ready', version: FILE_SERVER_VERSION });
       await box.writeFile('index.html', '<h1>baked</h1>');
       assert.equal(await box.readFile('index.html', 'utf8'), '<h1>baked</h1>');
       assert.equal((await box.listProcesses()).length, 0, 'started by the image, not as a kit process');
@@ -48,7 +51,7 @@ test('the builder template runs the file server, and runner can\'t use it', { sk
       assert.match(unsigned.stdout, /kit_unauthorized/);
       const takeover = await asRunner(`curl -s -X PUT --data '{"secret":"${'x'.repeat(40)}"}' http://127.0.0.1:3737/v1/files/secret`);
       assert.match(takeover.stdout, /kit_unclaimed/);
-      assert.deepEqual(await box.fileApiStatus(), { state: 'ready', version: FILE_SERVER_VERSION }, 'the secret is unchanged');
+      assert.deepEqual(await box.files.status(), { state: 'ready', version: FILE_SERVER_VERSION }, 'the secret is unchanged');
     });
 
     await t.test('nothing listens on the web terminal port', async () => {

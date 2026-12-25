@@ -1,15 +1,23 @@
-// The client for the kit's file server (file-server.ts), which listens on port
-// 3737 of an instance. Agent37Instance uses it for whole-file reads and writes
-// and folder downloads once the server answers, and falls back to exec
-// otherwise. See DECISIONS.md, "The file API".
+// The kit's file server (file-server.ts) as an add-on for Agent37Instance: it
+// listens on port 3737 of an instance, and the instance uses it for whole-file
+// reads and writes and folder downloads once it answers, with exec as the
+// fallback. Leave this file and file-server.ts out of a copy that doesn't use
+// it. See DECISIONS.md, "The file API".
+//
+//   const box = await Agent37Instance.create({ files: fileServer({ mode: 'install' }) });
+//   await fileServerOf(box).status();   // what answers on 3737
 import { createHash, createHmac } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import { Agent37Error } from '../errors.js';
+import type { Agent37Instance, DownloadOptions, FileTransport } from '../instance.js';
 import { readText, type Agent37Api } from './api.js';
-import { FILE_SERVER_PROTOCOL } from './file-server.js';
+import { FILE_SERVER, FILE_SERVER_PROTOCOL, FILE_SERVER_VERSION } from './file-server.js';
 
 /** The port the file server listens on (Agent37's instance API port). */
 export const FILE_API_PORT = 3737;
+
+/** The process name `mode: 'install'` runs the file server under. */
+export const FILE_SERVER_PROCESS = 'agent37-files';
 
 /**
  * The per-instance secret, computed by your backend from one master secret so
@@ -47,7 +55,7 @@ export function claimScript(secret: string): string {
 /** Who answers on port 3737. */
 export type FileApiState =
   | { state: 'ready'; version: string }
-  /** Our server, without this instance's secret yet (or with another instance's, after a fork): `setupFileApi()` fixes it. */
+  /** Our server, without this instance's secret yet (or with another instance's, after a fork): `FileServer.setup()` fixes it. */
   | { state: 'not_ready'; version: string }
   /** Agent37's gateway (an agent image): the kit doesn't use it. */
   | { state: 'gateway' }
@@ -178,4 +186,199 @@ function fileError(status: number, body: Record<string, unknown>, what: string):
     : status === 401 || status === 502 || code === 'kit_not_ready' ? 'API_ERROR'
     : what.startsWith('write') ? 'WRITE_FAILED' : 'READ_FAILED';
   return new Agent37Error(`Could not ${what} (HTTP ${status}, ${code})${message ? `: ${message}` : ''}`, kind, { status, code });
+}
+
+// ---- the add-on ----
+
+export interface FileServerOptions {
+  /**
+   * - `baked`: the image runs the server (templates/builder); setup only gives it its secret.
+   * - `install`: setup writes the server to the instance and starts it as a
+   *   process that restarts on boot (again when the kit has a newer version).
+   */
+  mode: 'baked' | 'install';
+  /** The secret for an instance ID. Default: `deriveFileSecret` with AGENT37_KIT_FILE_MASTER, so nothing is stored per instance. */
+  secret?: (instanceId: string) => string | Promise<string>;
+  /** Tests only: the server's address instead of `https://{id}-3737.agent37.app`. */
+  url?: string;
+}
+
+/**
+ * The kit's file server as an instance's `files`:
+ * `Agent37Instance.create({ files: fileServer({ mode: 'install' }) })`. Checks
+ * the options now, so a missing secret fails before any instance is made.
+ */
+export function fileServer(options: FileServerOptions): (instance: Agent37Instance) => FileServer {
+  if (options?.mode !== 'baked' && options?.mode !== 'install') {
+    throw new Agent37Error("fileServer needs mode 'baked' or 'install'", 'INVALID_ARGUMENT');
+  }
+  const master = process.env.AGENT37_KIT_FILE_MASTER;
+  if (!options.secret && !master) {
+    throw new Agent37Error('fileServer needs secret, or AGENT37_KIT_FILE_MASTER in the environment', 'INVALID_ARGUMENT');
+  }
+  const secret = options.secret ?? ((instanceId: string) => deriveFileSecret(master!, instanceId));
+  return instance => new FileServer(instance, options.mode, secret, options.url);
+}
+
+/** The kit's file server behind `instance.files`, for `setup()` and `status()`. Throws when the instance has none. */
+export function fileServerOf(instance: Agent37Instance): FileServer {
+  if (instance.files instanceof FileServer) return instance.files;
+  throw new Agent37Error('This instance has no file server: create it with files: fileServer(…)', 'INVALID_ARGUMENT');
+}
+
+/** `work`'s result, or the abort of `signal` if that comes first (`work` itself goes on). */
+function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+/**
+ * The file server behind one instance object (see `fileServer`). Reach it as
+ * `box.files` for `setup()` and `status()`. One signed look at the port decides
+ * whether calls go over HTTP; "absent" is looked at again after a minute.
+ */
+export class FileServer implements FileTransport {
+  #client?: Promise<FileApiClient>;
+  #probing?: Promise<FileApiState>;
+  /** What the last look at port 3737 found, and when (ms). */
+  #state?: { state: FileApiState; at: number };
+
+  constructor(
+    readonly instance: Agent37Instance,
+    readonly mode: 'baked' | 'install',
+    private readonly secretFor: (instanceId: string) => string | Promise<string>,
+    private readonly url?: string,
+  ) {}
+
+  async read(path: string, signal?: AbortSignal): Promise<Buffer | undefined> {
+    const client = await this.#ready(signal);
+    if (!client) return undefined;
+    try {
+      return await client.read(path, signal);
+    } catch (error) {
+      return this.#failed(error);
+    }
+  }
+
+  async write(path: string, content: Buffer, signal?: AbortSignal): Promise<boolean> {
+    const client = await this.#ready(signal);
+    if (!client) return false;
+    try {
+      await client.write(path, content, signal);
+      return true;
+    } catch (error) {
+      this.#failed(error);
+      return false;
+    }
+  }
+
+  async archive(dir: string, options: DownloadOptions): Promise<Readable | undefined> {
+    const client = await this.#ready(options.signal);
+    if (!client) return undefined;
+    try {
+      return await client.archive(dir, options);
+    } catch (error) {
+      return this.#failed(error);
+    }
+  }
+
+  /**
+   * Make the server usable: in `install` mode, write it to `~/.agent37-kit/`
+   * and start it (once, and again when the kit has a newer version); then give
+   * it this instance's secret. `create()` and `fork()` call this; call it
+   * yourself for an instance made before. Returns what answers on 3737.
+   *
+   * The secret goes in in two halves and never through exec, whose text
+   * another Linux user can read in /proc while it runs: one exec writes its
+   * sha256 to a file in the default user's private folder, then the secret
+   * goes over HTTPS and the server takes it only if it matches. A fork (which
+   * starts with its parent's secret) and a new master go the same way.
+   */
+  async setup(signal?: AbortSignal): Promise<FileApiState> {
+    // The server runs as the default user, whose files it serves and whose folder holds its secret.
+    if (this.instance.user === 'root') throw new Agent37Error('The file server needs the default user, not root', 'INVALID_ARGUMENT');
+    const client = await this.#getClient();
+    let state = await client.probe(signal);
+    const outdated = (state.state === 'ready' || state.state === 'not_ready') && state.version !== FILE_SERVER_VERSION;
+    if (this.mode === 'install' && (state.state === 'absent' || outdated)) {
+      await this.#install(signal);
+      state = await client.probe(signal);
+    }
+    if (state.state === 'not_ready') {
+      const claimed = await this.#exec(claimScript(await this.secretFor(await this.instance.id())), signal);
+      if (claimed.exit_code !== 0) throw new Agent37Error(claimed.stderr.trim() || 'Could not claim the file secret', 'WRITE_FAILED');
+      await client.provision(signal);
+      state = await client.probe(signal);
+    }
+    this.#state = { state, at: Date.now() };
+    return state;
+  }
+
+  /** What answers on port 3737 now: our server ready, ours without the secret, Agent37's gateway, or nothing. */
+  async status(signal?: AbortSignal): Promise<FileApiState> {
+    const state = await (await this.#getClient()).probe(signal);
+    this.#state = { state, at: Date.now() };
+    return state;
+  }
+
+  #getClient(): Promise<FileApiClient> {
+    return this.#client ??= this.instance.id().then(id =>
+      new FileApiClient(this.instance.api, id, async instanceId => this.secretFor(instanceId), this.url));
+  }
+
+  /** One raw exec as the instance's user, without a `cd` into a folder that may not exist yet. */
+  async #exec(command: string, signal?: AbortSignal) {
+    return this.instance.api.exec(await this.instance.id(), command, { signal, user: this.instance.user });
+  }
+
+  /** The client when the server answered as ours with our secret, else null (use exec). One look per minute at most. */
+  async #ready(signal?: AbortSignal): Promise<FileApiClient | null> {
+    if (this.instance.user === 'root') return null;
+    const known = this.#state;
+    if (known?.state.state === 'ready') return this.#getClient();
+    if (known?.state.state === 'gateway') return null;
+    if (known && Date.now() - known.at < 60_000) return null;
+    // One look shared by every call that needs it (writeFiles starts six at once). It runs without
+    // any one caller's signal, so a cancelled call doesn't record the server as absent; each
+    // caller still stops waiting on its own signal.
+    this.#probing ??= this.#getClient()
+      .then(client => client.probe())
+      .catch((): FileApiState => ({ state: 'absent' }))
+      .then(state => { this.#state = { state, at: Date.now() }; return state; })
+      .finally(() => { this.#probing = undefined; });
+    const state = await untilAborted(this.#probing, signal);
+    return state.state === 'ready' ? this.#getClient() : null;
+  }
+
+  /**
+   * After a call failed: answer "use exec" (undefined), or throw a real
+   * failure. A path outside the server's root goes through exec and leaves the
+   * server in use; an unavailable server is set aside for a minute.
+   */
+  #failed(error: unknown): undefined {
+    if (isOutsideRoot(error)) return undefined;
+    if (!isUnavailable(error)) throw error;
+    this.#state = { state: { state: 'absent' }, at: Date.now() };
+    return undefined;
+  }
+
+  async #install(signal?: AbortSignal): Promise<void> {
+    const write = await this.#exec([
+      `node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>18||(a===18&&b>=15)?0:40)' ` +
+        `|| { echo "The file server needs Node 18.15 or newer." >&2; exit 40; }`,
+      'D="$HOME/.agent37-kit"; mkdir -p "$D" && chmod 700 "$D"',
+      `printf %s '${Buffer.from(FILE_SERVER, 'utf8').toString('base64')}' | base64 -d > "$D/file-server.cjs.new"`,
+      'mv -f "$D/file-server.cjs.new" "$D/file-server.cjs"',
+    ].join('\n'), signal);
+    if (write.exit_code !== 0) throw new Agent37Error(write.stderr.trim() || 'Could not write the file server', 'PROCESS_FAILED');
+    // Again after a crash; every 30 s while the port is taken (3); never for bad settings (2) or an old Node (4).
+    await this.instance.startProcess(FILE_SERVER_PROCESS,
+      'while :; do node "$HOME/.agent37-kit/file-server.cjs"; c=$?; case $c in 2|4) exit $c ;; 3) sleep 30 ;; *) sleep 1 ;; esac; done',
+      { cwd: '/', port: FILE_API_PORT, restartOnBoot: true });
+  }
 }

@@ -5,13 +5,14 @@ import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Agent37Api, Agent37Instance, BLOCKED_PORTS, maskSecret } from '../dist/index.js';
+import { Agent37Api, Agent37Instance, BLOCKED_PORTS, fileServer, maskSecret } from '../dist/index.js';
 import { RETRY_WAITS_MS } from '../dist/client/api.js';
 import {
   ensureProcessScript as ensureProcess, installBootHookScript as installBootHook, listFilesScript, listProcessesScript,
   parseFileList, parseProcessList, processLogsScript as processLogs, processStatusScript as processStatus,
   restartProcessScript as restartProcess, startProcessScript as startProcess, stopProcessScript as stopProcess,
-  PROCESS_EXIT,
+  PROCESS_EXIT, jobStatusScript, listServersScript, parseJobReports, parseServerList, runJobScript, startServerScript,
+  stopServerScript,
 } from '../dist/scripts.js';
 import { gzipSync } from 'node:zlib';
 import { EDIT_SCRIPT } from '../dist/client/edit-script.js';
@@ -268,13 +269,96 @@ test('fork copies the instance and returns a handle on the copy', async t => {
   assert.deepEqual(calls[0].body, { name: 'copy' });
 });
 
-test('create() checks the file API options before it makes a billed instance', async t => {
+test('the file server add-on checks its secret before any billed instance is made', async t => {
   const master = process.env.AGENT37_KIT_FILE_MASTER;
   delete process.env.AGENT37_KIT_FILE_MASTER;
   t.after(() => { if (master !== undefined) process.env.AGENT37_KIT_FILE_MASTER = master; });
   const calls = mock(t);
-  await assert.rejects(Agent37Instance.create({ apiKey: 'k', fileApi: 'install' }), { code: 'INVALID_ARGUMENT' });
+  // Thrown while the options are written, before create() can run.
+  assert.throws(() => Agent37Instance.create({ apiKey: 'k', files: fileServer({ mode: 'install' }) }), { code: 'INVALID_ARGUMENT' });
   assert.equal(calls.length, 0, 'no instance was created');
+});
+
+test('listening servers: parsed from ss and /proc, IPv4 and IPv6 merged, the command kept argument by argument', () => {
+  const b = text => Buffer.from(text).toString('base64');
+  const stdout = [
+    'boot\t6d5f55b8-515d-44c0-a46e-42d9c6aa0300\t1766660000\t100',
+    'port\t22022\t0.0.0.0',
+    'port\t22022\t*',
+    // npm rewrites its title as one string padded with spaces (measured).
+    `port\t5101\t0.0.0.0\t67\t39\t2500\t${b('/home/node/site/a')}\t${b('/home/node/.cache/x.out (deleted)')}\t${b('npm run dev          ')}`,
+    `port\t5101\t[::]\t67\t39\t2500\t${b('/home/node/site/a')}\t${b('/home/node/.cache/x.out (deleted)')}\t${b('npm run dev          ')}`,
+    `port\t5173\t127.0.0.1\t90\t88\t3000\t${b('/home/node/site/my app')}\t${b('/home/node/site/my app/dev.log')}\t${b("node\0vite\0--port\0it's 5173\0")}\t0`,
+    // npm dropped the `--` of `npm run dev -- --port 5203` (measured); started by an exec that still runs.
+    `port\t5203\t0.0.0.0\t53\t39\t3100\t${b('/home/node/site/app')}\t${b('/home/node/site/app/dev.log')}\t${b('npm run dev --port 5203      ')}\t0`,
+    `port\t5204\t0.0.0.0\t60\t27\t3200\t${b('/home/node/site')}\t${b('/x.log')}\t${b('timeout\0-k\0')}\t1`,
+  ].join('\n');
+  const { bootId, servers } = parseServerList(stdout);
+  assert.equal(bootId, '6d5f55b8-515d-44c0-a46e-42d9c6aa0300');
+  assert.deepEqual(servers.map(s => [s.port, s.reachable, s.pid]),
+    [[5101, true, 67], [5173, false, 90], [5203, true, 53], [5204, true, 60], [22022, true, undefined]]);
+  assert.deepEqual(servers[2].command, ['npm run dev -- --port 5203'], 'the -- npm dropped is put back');
+  const titled = title => parseServerList(`boot\tx\t1\t100\nport\t5400\t0.0.0.0\t9\t8\t1\t\t\t${b(title)}\t0`).servers[0].command;
+  assert.deepEqual(titled('npm start --port 5403   '), ['npm start -- --port 5403']);
+  assert.deepEqual(titled('npm exec srv --port 5405'), ['npm exec -- srv --port 5405']);
+  assert.deepEqual(titled('npm run dev -- --port 5401'), ['npm run dev -- --port 5401'], 'a kept -- is left alone');
+  assert.deepEqual(titled('npm run dev'), ['npm run dev']);
+  assert.deepEqual([servers[3].inRunningCommand, servers[3].topPid, servers[3].command], [true, undefined, undefined]);
+  assert.deepEqual(servers[0].command, ['npm run dev']);
+  assert.match(startServerScript({ command: servers[0].command, cwd: '/a', log: '/a/dev.log' }), /nohup 'sh' '-c' 'npm run dev' >/);
+  assert.equal(servers[0].cwd, '/home/node/site/a');
+  assert.equal(servers[0].startedAt, 1766660025);
+  assert.deepEqual(servers[1].command, ['node', 'vite', '--port', "it's 5173"]);
+  const start = startServerScript({ command: servers[1].command, cwd: servers[1].cwd, log: '/home/node/site/my app/dev.log' });
+  assert.match(start, /nohup 'node' 'vite' '--port' 'it'\\''s 5173' > '\/home\/node\/site\/my app\/dev\.log' 2>&1 < \/dev\/null &/);
+  assert.match(start, /^cd '\/home\/node\/site\/my app' \|\| exit 1/);
+  assert.match(stopServerScript(39), /^T=39;/);
+  assert.throws(() => stopServerScript(1), { code: 'INVALID_ARGUMENT' });
+  assert.throws(() => startServerScript({ command: [], cwd: '/', log: '/tmp/x' }), { code: 'INVALID_ARGUMENT' });
+  assert.match(listServersScript(), /ss -ltnpH/);
+});
+
+test('job scripts are valid shell, carry the command as base64, and their reports parse', () => {
+  const run = runJobScript({ id: 'j-1', command: "pkill -f 'zz unique'; npm run dev", cwd: '/home/node/my app', alsoReport: ['j-0'] });
+  for (const script of [run, runJobScript({ id: 'j-2', command: 'ls', cwd: '/', waitSeconds: 0, returnOnPort: false }), jobStatusScript(['j-1', 'j-0'])]) {
+    assert.equal(spawnSync('sh', ['-n'], { input: script }).status, 0, script.slice(0, 200));
+  }
+  assert.ok(!run.includes('zz unique') && !run.includes('npm run dev'), 'the command never appears as text');
+  assert.match(run, /cd '\/home\/node\/my app' \|\| exit 1/);
+  assert.match(run, /report 'j-0' ''/);
+  assert.throws(() => runJobScript({ id: '../x', command: 'ls', cwd: '/' }), { code: 'INVALID_ARGUMENT' });
+  assert.throws(() => runJobScript({ id: 'x', command: 'ls', cwd: '/', waitSeconds: -1 }), { code: 'INVALID_ARGUMENT' });
+  const b = text => Buffer.from(text).toString('base64');
+  const reports = parseJobReports([
+    `job\tj-1\trunning\t\t4121\tport\t5173,\t12\t0\t${b('VITE ready\n')}\t\t/home/node/.cache/agent37-kit/jobs/j-1.out\t/home/node/.cache/agent37-kit/jobs/j-1.err`,
+    `job\tj-0\tfinished\t2\t4000\t\t\t0\t5\t\t${b('oops\n')}\t/a.out\t/a.err`,
+    `job\tj-9\tgone\t\t3999\t\t\t0\t0\t\t\t/b.out\t/b.err`,
+  ].join('\n'));
+  assert.deepEqual(reports.map(r => [r.id, r.state, r.exitCode, r.handedOff, r.ports]),
+    [['j-1', 'running', undefined, 'port', [5173]], ['j-0', 'finished', 2, undefined, []], ['j-9', 'gone', undefined, undefined, []]]);
+  assert.equal(reports[0].stdout, 'VITE ready\n');
+  assert.equal(reports[1].stderr, 'oops\n');
+});
+
+test('the real job report runs and parses: a finished job and one that is gone', () => {
+  const home = mkdtempSync(join(tmpdir(), 'jobs-'));
+  try {
+    const jobs = join(home, '.cache', 'agent37-kit', 'jobs');
+    execFileSync('sh', ['-c', `mkdir -p "$1" && cd "$1" && printf 'hello\\n' > a.out && : > a.err && echo 3 > a.code && echo 99999 > a.pid && : > b.out && : > b.err && echo 99998 > b.pid`, 'sh', jobs.replaceAll('\\', '/')]);
+    const run = spawnSync('sh', [], { input: jobStatusScript(['a', 'b']), env: { ...process.env, HOME: home.replaceAll('\\', '/') }, encoding: 'utf8' });
+    const [a, b] = parseJobReports(run.stdout);
+    assert.deepEqual([a?.id, a?.state, a?.exitCode, a?.stdout, a?.pid], ['a', 'finished', 3, 'hello\n', 99999], run.stdout + run.stderr);
+    assert.deepEqual([b?.id, b?.state, b?.exitCode], ['b', 'gone', undefined]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('an instance without files makes no file server request, and copying instance.ts needs no file server', () => {
+  const box = new Agent37Instance({ api: new Agent37Api('k'), id });
+  assert.equal(box.files, undefined);
+  const source = readFileSync(new URL('../src/instance.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /from '\.\/client\/file-(api|server)\.js'/);
 });
 
 test('update leaves a stopped instance stopped; resize waits for a host move', async t => {

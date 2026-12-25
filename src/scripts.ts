@@ -14,7 +14,6 @@ export {
   restartProcess as restartProcessScript,
   startProcess as startProcessScript,
   stopProcess as stopProcessScript,
-  STRIP_PLATFORM_ENV,
   type ProcessEntry,
   type StartProcessOptions as ProcessScriptOptions,
 } from './client/background.js';
@@ -24,5 +23,13 @@ export {
   type FileListEntry, type ListFilesOptions, type Run, type TextEdit,
 } from './client/files.js';
 export { EDIT_SCRIPT } from './client/edit-script.js';
-/** Quote a value so `sh` takes it literally. */
-export { quote } from './client/shell.js';
+// Commands that can move to the background instead of stalling the caller (client/jobs.ts).
+export {
+  DEFAULT_JOBS_DIR, jobStatusScript, parseJobReports, runJobScript, type JobReport, type RunJobOptions,
+} from './client/jobs.js';
+// The native way to find servers: what listens, whatever started it (client/servers.ts).
+export {
+  listServersScript, parseServerList, startServerScript, stopServerScript, type ListeningServer, type ServerList,
+} from './client/servers.js';
+/** Quote a value so `sh` takes it literally; unset Agent37's own variables. */
+export { PLATFORM_ENV_PREFIXES, STRIP_PLATFORM_ENV, quote } from './client/shell.js';

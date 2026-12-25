@@ -1,5 +1,5 @@
 // The file API on a real instance: the kit installs its file server on
-// agent37-base (fileApi: 'install') and uses it for reads, writes and folder
+// agent37-base (fileServer({ mode: 'install' })) and uses it for reads, writes and folder
 // downloads. Needs AGENT37_API_KEY; creates one instance and deletes it.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -7,7 +7,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import https from 'node:https';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Agent37Instance, FILE_SERVER_VERSION as version, deriveFileSecret, signRequest } from '../dist/index.js';
+import { Agent37Instance, FILE_SERVER_VERSION as version, deriveFileSecret, fileServer, signRequest } from '../dist/index.js';
 
 const key = process.env.AGENT37_API_KEY;
 const master = randomBytes(24).toString('base64url');
@@ -35,14 +35,14 @@ function raw(id, method, path, { secret, body, hash, sendBytes } = {}) {
 
 test('the file API, installed on agent37-base', async t => {
   const box = await Agent37Instance.create({
-    workingDirectory: '/home/node/site', fileApi: 'install', fileSecret,
+    workingDirectory: '/home/node/site', files: fileServer({ mode: 'install', secret: fileSecret }),
     metadata: { purpose: 'agent37-kit-test' }, autoDeleteSeconds: 3600, network: 'allow-all',
   });
   const id = await box.id();
   console.log('instance', id);
   try {
     await t.test('create installs the server and gives it this instance\'s secret', async () => {
-      assert.deepEqual(await box.fileApiStatus(), { state: 'ready', version });
+      assert.deepEqual(await box.files.status(), { state: 'ready', version });
       const listed = await box.listProcesses();
       assert.ok(listed.some(p => p.name === 'agent37-files' && p.running && p.port === 3737 && p.restartOnBoot));
       assert.equal((await box.exec('stat -c %a ~/.agent37-kit ~/.agent37-kit/file-secret')).stdout, '700\n600\n');
@@ -99,7 +99,7 @@ test('the file API, installed on agent37-base', async t => {
     await t.test('a secret nobody claimed is refused', async () => {
       const takeover = Buffer.from(JSON.stringify({ secret: 'x'.repeat(40) }));
       assert.equal((await raw(id, 'PUT', '/v1/files/secret', { body: takeover })).body.error.code, 'kit_unclaimed');
-      assert.deepEqual(await box.fileApiStatus(), { state: 'ready', version });
+      assert.deepEqual(await box.files.status(), { state: 'ready', version });
     });
 
     await t.test('without the file server, a folder still downloads over exec', async () => {
@@ -118,7 +118,7 @@ test('the file API, installed on agent37-base', async t => {
       assert.deepEqual([short.exitCode, short.stdout, short.stderr, short.note], [0, 'hi\n', 'oops\n', undefined]);
       const long = await tools.shell.execute({ command: 'yes x | head -c 60000' }, {});
       assert.ok(long.stdout.length < 25_000 && long.stdout.includes('…'));
-      const saved = long.note.match(/~\/\.cache\/agent37-kit\/out\/[0-9a-f-]+\.out/)[0];
+      const saved = long.note.match(/~\/\.cache\/agent37-kit\/jobs\/[0-9a-f-]+\.out/)[0];
       assert.equal((await box.exec(`wc -c < ${saved}`)).stdout.trim(), '60000', 'all of it is in the file the note names');
       const big = await tools.shell.execute({ command: `X='${'a'.repeat(200_000)}'; echo "\${#X}"` }, {});
       assert.equal(big.stdout, '200000\n');
@@ -130,7 +130,7 @@ test('the file API, installed on agent37-base', async t => {
     await t.test('a fork gets its own secret', async () => {
       const copy = await box.fork({ metadata: { purpose: 'agent37-kit-test' } });
       try {
-        assert.deepEqual(await copy.fileApiStatus(), { state: 'ready', version });
+        assert.deepEqual(await copy.files.status(), { state: 'ready', version });
         assert.equal(await copy.readFile('keep.txt', 'utf8'), 'the old content');
         const copyId = await copy.id();
         const path = `/v1/files/content?path=${encodeURIComponent('/home/node/site/keep.txt')}`;
@@ -153,7 +153,7 @@ test('the file API, installed on agent37-base', async t => {
       await box.restart();
       let state;
       for (let i = 0; i < 30; i++) {
-        state = await box.fileApiStatus();
+        state = await box.files.status();
         if (state.state === 'ready') break;
         await delay(2000);
       }

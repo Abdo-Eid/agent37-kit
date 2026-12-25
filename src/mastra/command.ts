@@ -4,7 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import { SandboxAbortError, SandboxError, type CommandResult, type ExecuteCommandOptions } from '@mastra/core/workspace';
 import { MAX_EXEC_BODY_BYTES, type Agent37Api, type ExecUser } from '../client/api.js';
-import { PLATFORM_ENV_PREFIXES } from '../client/background.js';
+import { PLATFORM_ENV_PREFIXES } from '../client/shell.js';
 import { quote } from '../client/shell.js';
 
 /** Whether a command keeps the `AGENT37_*` and `OPENCLAW_*` variables (hygiene, not a security boundary). */
