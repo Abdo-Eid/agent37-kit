@@ -28,7 +28,7 @@ const [info, view] = await Promise.all([
   }),
 ]);
 const processes = parseProcessList(view.processes.stdout); // [{ name, running, port, startedAt, command }]
-const { entries, more } = parseFileList(view.files.stdout);
+const { entries, more } = parseFileList(view.files.stdout, 2000); // the same max, so `more` is right
 ```
 
 Four rules make the difference:
@@ -55,11 +55,11 @@ usage: `free -b | awk 'NR==2{print $3, $2}'; df -B1 --output=used,size /home/nod
 // stdout: "362500096 4294967296\n315715584 4319256576"
 ```
 
-`box.metrics()` (`GET /v1/instances/{id}/metrics`, [docs](https://www.agent37.com/docs/agents-api/metrics.md)) is for history, not for a live meter. It is sampled about once a minute on the host, is empty for the first couple of minutes of a new instance, reports a smaller memory figure than `free` (259 MB against 362 MB above; the docs don't say which measure it is), and has no memory on `vm` and `performance` instances. Its strengths: it costs no exec, works while the instance sleeps, and keeps 14 days, which suits a usage chart or a billing view. If you call it next to a view, load it separately, so a slow answer can't hold the view back.
+`box.metrics()` (`GET /v1/instances/{id}/metrics`, [docs](https://www.agent37.com/docs/agents-api/metrics.md)) is for history, not for a live meter. It is sampled about once a minute on the host, is empty for the first couple of minutes of a new instance, reports a smaller memory figure than `free` (259 MB against 362 MB above), and has no memory on `vm` and `performance` instances. Agent37's resize docs say it shows the instance's real working set, the number to size against. Its strengths: it costs no exec, can be read while the instance sleeps (only disk keeps reporting then), and keeps 14 days, which suits a usage chart or a billing view. If you call it next to a view, load it separately, so a slow answer can't hold the view back.
 
 ## Stream a file to the UI from the model, write it to the instance once
 
-It is tempting to show a file "as it is written" by watching it grow on the instance. Don't: Agent37's edge holds an upload until it is complete and then passes it on in one burst (measured: 50 MB took 130 s from the client and about 0.5 s inside), so there is nothing to stream. And the one program that does see a half-written file is the dev server, which then shows a build error in the preview ([gateway#46](https://github.com/agent37-platform/gateway/issues/46)).
+It is tempting to show a file "as it is written" by watching it grow on the instance. Don't: Agent37's edge holds an upload until it is complete ([measured](files-without-a-file-api.md#when-files-outgrow-exec-the-kits-file-server)), so there is nothing to stream. And the one program that does see a half-written file is the dev server, which then shows a build error in the preview ([gateway#46](https://github.com/agent37-platform/gateway/issues/46)).
 
 The content exists before the instance gets it: it is the model's output, and it reaches your server first. Mastra streams a tool call's arguments while the model generates them (`tool-call-input-streaming-start`, then `tool-call-delta` chunks with the next piece of the arguments). Forward those to the browser and render the file as it is typed. When the call is complete, the tool writes the whole file once with `writeFile`, which lands whole:
 

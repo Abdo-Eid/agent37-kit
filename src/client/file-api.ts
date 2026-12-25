@@ -24,7 +24,8 @@ export function deriveFileSecret(master: string, instanceId: string): string {
 /**
  * The `Authorization` value for one request: an HMAC of the method, the path
  * with its query, the time, and the body's sha256. The server refuses it after
- * 5 minutes; it only ever authorizes that same request.
+ * 5 minutes (longer for a big upload, which the edge holds until it has all of
+ * it); it only ever authorizes that same request.
  */
 export function signRequest(secret: string, method: string, pathAndQuery: string, bodySha256?: string, now = Date.now()): string {
   const ts = String(Math.floor(now / 1000));
@@ -60,14 +61,14 @@ export class FileApiClient {
   constructor(
     private readonly api: Agent37Api,
     private readonly id: string,
-    private readonly secretFor: (keyId: string) => Promise<string>,
+    private readonly secretFor: (instanceId: string) => Promise<string>,
     private readonly baseUrl?: string,
   ) {}
 
-  async #send(method: string, pathAndQuery: string, options: { body?: Buffer; signed?: boolean; secret?: string; signal?: AbortSignal } = {}) {
+  async #send(method: string, pathAndQuery: string, options: { body?: Buffer; signed?: boolean; signal?: AbortSignal } = {}) {
     const headers: Record<string, string> = {};
     if (options.signed !== false) {
-      const secret = options.secret ?? await this.secretFor(this.id);
+      const secret = await this.secretFor(this.id);
       const hash = options.body ? createHash('sha256').update(options.body).digest('hex') : undefined;
       if (hash) headers['Kit-Content-SHA256'] = hash;
       headers['Authorization'] = signRequest(secret, method, pathAndQuery, hash);
@@ -124,7 +125,13 @@ export class FileApiClient {
     const answer = await this.#send('GET', `/v1/files/content?path=${encodeURIComponent(path)}`, { signal });
     if (answer.status !== 200) return this.#json<never>(answer, `read ${path}`);
     const parts: Buffer[] = [];
-    for await (const part of answer.body) parts.push(Buffer.isBuffer(part) ? part : Buffer.from(part));
+    try {
+      for await (const part of answer.body) parts.push(Buffer.isBuffer(part) ? part : Buffer.from(part));
+    } catch (error) {
+      // Cut off on the way (not by the caller): the same as no answer, so the read goes through exec.
+      if (signal?.aborted) throw error;
+      throw new Agent37Error(`Reading ${path} was cut off`, 'CONNECTION_FAILED');
+    }
     const content = Buffer.concat(parts);
     const length = Number(answer.headers['content-length']);
     if (Number.isFinite(length) && content.length !== length) throw new Agent37Error(`Reading ${path} was cut off`, 'CONNECTION_FAILED');
@@ -145,6 +152,14 @@ export class FileApiClient {
     if (answer.status !== 200) return this.#json<never>(answer, `download ${dir}`);
     return answer.body;
   }
+}
+
+/**
+ * Whether the server refused a path outside its root (`KIT_FILES_ROOT`, `/home/node` in
+ * templates/builder). The server is fine; exec can reach that path.
+ */
+export function isOutsideRoot(error: unknown): boolean {
+  return error instanceof Agent37Error && error.details?.code === 'outside_root';
 }
 
 /** Whether an error from the file API means "fall back to exec" rather than a real failure. */

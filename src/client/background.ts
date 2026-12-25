@@ -18,6 +18,7 @@
 // them). Agent37's base and agent images run ~/.agent37/hooks/post-restart.sh
 // as the default user on every boot; `restartOnBoot` adds one line there that
 // starts every process marked `.boot`.
+import { Agent37Error } from '../errors.js';
 import { quote } from './shell.js';
 
 /** Prefixes of the variables Agent37 puts in every instance's environment. */
@@ -51,13 +52,17 @@ export interface StartProcessOptions {
 export const STRIP_PLATFORM_ENV = `for v in $(env | sed -n 's/^\\(${
   PLATFORM_ENV_PREFIXES.map(p => `${p}[A-Za-z0-9_]*`).join('\\|')}\\)=.*/\\1/p'); do unset "$v"; done`;
 
+function invalid(message: string): never {
+  throw new Agent37Error(message, 'INVALID_ARGUMENT');
+}
+
 function checkName(name: string) {
-  if (!PROCESS_NAME.test(name)) throw new Error('A process name is lowercase letters, digits, dots, dashes and underscores');
+  if (!PROCESS_NAME.test(name)) invalid('A process name is lowercase letters, digits, dots, dashes and underscores');
 }
 
 function stateExpr(stateDir: string): string {
   if (stateDir.startsWith('/')) return quote(stateDir);
-  if (stateDir.includes('..') || !/^[\w./-]+$/.test(stateDir)) throw new Error('stateDir must be absolute or a plain folder under home');
+  if (stateDir.includes('..') || !/^[\w./-]+$/.test(stateDir)) invalid('stateDir must be absolute or a plain folder under home');
   return `"$HOME"/${quote(stateDir)}`;
 }
 
@@ -91,9 +96,9 @@ log_end() { tail -n "$1" "$D/$N.log" 2>/dev/null | tail -c 20000; }
 const portHelpers = `
 command -v curl > /dev/null || { echo "This image has no curl, which is needed to check the port." >&2; exit 1; }
 IP=$(hostname -i | cut -d' ' -f1)
-# Any answer counts, even an error page: curl exits 7 when nobody listens and 28 when nothing replies in time.
-# $2: seconds to wait for a reply (default 5).
-answers() { curl -s -o /dev/null -m "\${2:-5}" "http://$1:$PORT/"; c=$?; [ $c -ne 7 ] && [ $c -ne 28 ]; }
+# Any answer counts, even an error page: curl exits 7 when nobody listens and 28 when nothing replies in time
+# (3 and 6: no usable address, so no answer either). $2: seconds to wait for a reply (default 5).
+answers() { curl -s -o /dev/null -m "\${2:-5}" "http://$1:$PORT/"; c=$?; case $c in 3|6|7|28) return 1 ;; esac; }
 up() { answers "$IP" "$1"; }
 # Wait up to a minute for the port. Each check waits only for what is left of the minute, so a server
 # that accepts connections but never replies can't stretch it.
@@ -157,10 +162,10 @@ function script(command: string, options: StartProcessOptions): string {
 export function startProcess(name: string, command: string, options: StartProcessOptions, stateDir = DEFAULT_STATE_DIR): string {
   checkName(name);
   if (/&\s*$/.test(command) && !/&&\s*$/.test(command)) {
-    throw new Error('Leave out the trailing "&": startProcess keeps the command running in the background itself.');
+    invalid('Leave out the trailing "&": startProcess keeps the command running in the background itself.');
   }
   const { port, restartOnBoot } = options;
-  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error('port must be 1-65535');
+  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) invalid('port must be 1-65535');
   return `${helpers(name, stateDir)}${port ? `PORT=${port}\n${portHelpers}` : ''}
 stop
 ${port ? `up 2 && { echo "Port ${port} is already used by another program." >&2; exit ${PROCESS_EXIT.portTaken}; }` : ''}
@@ -243,7 +248,7 @@ export function parseProcessList(stdout: string): ProcessEntry[] {
 /** The last `lines` lines of a process's output, 20 KB at most. */
 export function processLogs(name: string, lines = 100, stateDir = DEFAULT_STATE_DIR): string {
   checkName(name);
-  if (!Number.isInteger(lines) || lines < 1) throw new Error('lines must be a positive integer');
+  if (!Number.isInteger(lines) || lines < 1) invalid('lines must be a positive integer');
   return `${helpers(name, stateDir)}
 log_end ${lines}
 `;

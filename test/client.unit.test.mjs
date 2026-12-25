@@ -267,3 +267,35 @@ test('fork copies the instance and returns a handle on the copy', async t => {
   assert.equal(calls[0].url, `${control}/${id}/fork`);
   assert.deepEqual(calls[0].body, { name: 'copy' });
 });
+
+test('create() checks the file API options before it makes a billed instance', async t => {
+  const master = process.env.AGENT37_KIT_FILE_MASTER;
+  delete process.env.AGENT37_KIT_FILE_MASTER;
+  t.after(() => { if (master !== undefined) process.env.AGENT37_KIT_FILE_MASTER = master; });
+  const calls = mock(t);
+  await assert.rejects(Agent37Instance.create({ apiKey: 'k', fileApi: 'install' }), { code: 'INVALID_ARGUMENT' });
+  assert.equal(calls.length, 0, 'no instance was created');
+});
+
+test('update leaves a stopped instance stopped; resize waits for a host move', async t => {
+  const box = new Agent37Instance({ api: new Agent37Api('k'), id });
+  const stopped = { id, status: 'stopped' };
+  const calls = mock(t, { id, status: 'stopped', image_digest: 'sha256:x' }, { ...stopped, template: 'agent37-base' },
+    { id, status: 'updating', resources: { cpu: 2, memory: 4, disk: 20 } }, { id, status: 'running' }, { id, status: 'running' });
+  assert.equal((await box.update()).status, 'stopped');
+  assert.deepEqual(calls.map(c => c.method + ' ' + c.url), [`POST ${control}/${id}/update`, `GET ${control}/${id}`], 'no start');
+  assert.equal((await box.resize({ disk: 20 })).status, 'running');
+});
+
+test('a template build whose start was refused is retried as a new build', async t => {
+  const api = new Agent37Api('k');
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 200 }));
+  const build = n => ({ id: `b${n}`, upload_url: `https://upload.example/b${n}` });
+  const calls = mock(t, build(1), [503, { error: { code: 'try_again' } }], build(2), {},
+    { status: 'succeeded', offset: 0 }, { name: 'site', scope: 'workspace', status: 'ready', revision: 1 });
+  await api.buildTemplate({ name: 'site', context: Buffer.from('x') });
+  assert.deepEqual(calls.map(c => c.method + ' ' + c.url.replace('https://api.agent37.com/v1', '')), [
+    'POST /template-builds', 'POST /template-builds/b1/start', 'POST /template-builds', 'POST /template-builds/b2/start',
+    'GET /template-builds/b2/logs?offset=0', 'GET /templates/site',
+  ]);
+});

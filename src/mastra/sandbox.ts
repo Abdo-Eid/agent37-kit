@@ -6,12 +6,15 @@ import {
   type ProviderStatus, type SandboxFileInput, type SandboxInfo, type SandboxNetworking, type SandboxStartOptions,
   type SandboxStartResult, type WriteFilesOptions,
 } from '@mastra/core/workspace';
-import { Agent37Api, isPreviewPort, validateId, type ExecUser } from '../client/api.js';
+import { Agent37Api, BLOCKED_PORTS, checkTemplateRef, isPreviewPort, validateId, type ExecUser } from '../client/api.js';
 import type { Run } from '../client/files.js';
 import { prepare } from './command.js';
 import { Agent37Filesystem } from './filesystem.js';
 import { checkFile, upload } from './write-files.js';
-import { Agent37Instance, type InstanceOptions, type UrlStore } from '../instance.js';
+import {
+  Agent37Instance, WRITE_CONCURRENCY, checkWorkingDirectory, eachLimited, instanceCreateBody,
+  type InstanceOptions, type UrlStore,
+} from '../instance.js';
 
 /** How `networking.getPortUrl()` exposes a port. */
 export interface Agent37PreviewOptions {
@@ -33,7 +36,12 @@ export interface Agent37PreviewOptions {
 export interface Agent37SandboxOptions extends Omit<MastraSandboxOptions, 'processes'> {
   /** Defaults to AGENT37_API_KEY. */
   apiKey?: string;
-  /** Reconnect to exactly this instance. Destroying the workspace will delete it. */
+  /**
+   * Reconnect to exactly this instance. Destroying the workspace deletes it
+   * once the sandbox has started; one destroyed before it ever started leaves
+   * the instance alone. Recreating it (Mastra's `_reset()`) makes a new
+   * instance with the same template, type, region, size and settings.
+   */
   instanceId?: string;
   /** New instances only: a system template, one of your workspace templates, `name@version` to pin. Default `agent37-base`. */
   template?: string;
@@ -71,9 +79,9 @@ export interface Agent37SandboxOptions extends Omit<MastraSandboxOptions, 'proce
   /** How `networking.getPortUrl()` exposes ports. */
   preview?: Agent37PreviewOptions;
   /**
-   * The only ports that get URLs, e.g. `[5173]` (7681, 22022 and 22023 never
-   * do). Set it on agent images, which run their own services behind the edge
-   * without a login of their own (guides/custom-templates.md).
+   * The only ports that get URLs, e.g. `[5173]` (3737, 7681, 22022 and 22023
+   * never do). Set it on agent images, which run their own services behind the
+   * edge without a login of their own (guides/preview-links.md).
    */
   allowPorts?: number[];
   /** Where URLs are kept for reuse, shared with `sandbox.instance`. See {@link UrlStore}. */
@@ -98,6 +106,15 @@ function invalid(message: string): never {
   throw new SandboxError(message, 'INVALID_ARGUMENT');
 }
 
+/** Run a base check, turning its error into Mastra's. */
+function asSandboxError(check: () => void): void {
+  try {
+    check();
+  } catch (error) {
+    invalid(error instanceof Error ? error.message : String(error));
+  }
+}
+
 function checkAbort(signal?: AbortSignal) {
   if (signal?.aborted) throw new SandboxAbortError('Agent37 operation', signal.reason);
 }
@@ -111,7 +128,11 @@ export class Agent37Sandbox extends MastraSandbox {
   readonly provider = 'agent37';
   status: ProviderStatus = 'pending';
   readonly #api: Agent37Api;
-  readonly #create: { key: string; body: object };
+  /** The next create: its Idempotency-Key and body. Both change when `_reset()` replaces the instance. */
+  #create: { key: string; body: object };
+  /** Made with `instanceId`, so there are no create options: a recreate copies the instance's own. */
+  readonly #attached: boolean;
+  #resetting = false;
   readonly #user: ExecUser;
   readonly #stripEnv: boolean;
   readonly #preview: PreviewSettings;
@@ -123,10 +144,11 @@ export class Agent37Sandbox extends MastraSandbox {
 
   /**
    * Browser URLs for ports in the instance (`preview.mode`). Returns `null`
-   * before the sandbox has started, for an invalid port, for a port in
+   * while the sandbox isn't running, for an invalid port, for a port in
    * `BLOCKED_PORTS` (7681 is the base and agent images' writable browser
-   * terminal), for a port missing from `preview.ports` when that is set, or
-   * when Agent37 refuses; nothing is started just to make a URL.
+   * terminal, 3737 the instance's API port), for a port missing from
+   * `allowPorts` when that is set, or when Agent37 refuses; nothing is
+   * started just to make a URL.
    */
   override readonly networking: SandboxNetworking = { getPortUrl: port => this.#portUrl(port) };
 
@@ -135,9 +157,7 @@ export class Agent37Sandbox extends MastraSandbox {
       idleTimeoutSeconds, autoDeleteSeconds, network, user = 'default', stripPlatformEnv = false, preview = {},
       allowPorts, urlStore, stateDir, workingDirectory = '/home/node', ...base } = options;
     super({ ...base, workingDirectory, name: 'Agent37Sandbox' });
-    if (!posix.isAbsolute(workingDirectory) || workingDirectory.includes('\0')) {
-      invalid('workingDirectory must be an absolute Linux path');
-    }
+    asSandboxError(() => checkWorkingDirectory(workingDirectory));
     if (instanceId !== undefined) {
       validateId(instanceId);
       const createOnly = [template, type, region, resources, instanceName, instanceEnv, metadata, autoSleep,
@@ -147,7 +167,7 @@ export class Agent37Sandbox extends MastraSandbox {
     checkRange('idleTimeoutSeconds', idleTimeoutSeconds, 300, 259200);
     checkRange('autoDeleteSeconds', autoDeleteSeconds, 3600, 31536000);
     if (autoSleep === false && idleTimeoutSeconds !== undefined) invalid('idleTimeoutSeconds requires autoSleep');
-    if (template !== undefined && !/^[\w./-]+(@[\w.-]+)?$/.test(template)) invalid('Invalid template name');
+    if (template !== undefined) asSandboxError(() => checkTemplateRef(template));
     if (region !== undefined && !['us', 'eu', 'ap-south'].includes(region)) invalid('region must be us, eu or ap-south');
     for (const [key, value] of Object.entries(resources ?? {})) {
       if (!['cpu', 'memory', 'disk'].includes(key)) invalid(`Unknown resource ${key}`);
@@ -160,7 +180,7 @@ export class Agent37Sandbox extends MastraSandbox {
     if (!['default', 'root'].includes(user)) invalid("user must be 'default' or 'root'");
     const { mode = 'embed', ttlSeconds = 3600, prefix } = preview;
     if (allowPorts !== undefined && (!Array.isArray(allowPorts) || !allowPorts.every(isPreviewPort))) {
-      invalid('allowPorts must list ports from 1 to 65535, not 7681, 22022 or 22023');
+      invalid(`allowPorts must list ports from 1 to 65535, not ${[...BLOCKED_PORTS].join(', ')}`);
     }
     if (!['embed', 'signed', 'public'].includes(mode)) invalid("preview.mode must be 'embed', 'signed' or 'public'");
     checkRange('preview.ttlSeconds', ttlSeconds, 60, 604800);
@@ -175,16 +195,13 @@ export class Agent37Sandbox extends MastraSandbox {
     this.#preview = { mode, ttlSeconds, ...(prefix && { prefix }) };
     this.#instanceOptions = { ...(allowPorts && { allowPorts: [...allowPorts] }), urlStore, stateDir };
     this.id = instanceId ?? `mastra-${randomUUID()}`;
-    const sleeps = autoSleep ?? true;
+    this.#attached = instanceId !== undefined;
     this.#create = {
       key: randomUUID(),
-      body: {
-        template: template ?? 'agent37-base', type, region, resources: resources && { ...resources },
-        name: instanceName, env: instanceEnv && { ...instanceEnv }, metadata: metadata && { ...metadata }, network,
-        // 300 s, Agent37's minimum, like Agent37Instance.create (Agent37's own default is 900).
-        auto_sleep: sleeps, idle_timeout_seconds: idleTimeoutSeconds ?? (sleeps ? 300 : undefined),
-        auto_delete_seconds: autoDeleteSeconds,
-      },
+      body: instanceCreateBody({
+        template, type, region, resources, name: instanceName, env: instanceEnv, metadata, network,
+        autoSleep, idleTimeoutSeconds, autoDeleteSeconds,
+      }),
     };
   }
 
@@ -258,8 +275,40 @@ export class Agent37Sandbox extends MastraSandbox {
   }
 
   override async destroy(): Promise<void> {
-    if (this.status !== 'destroying') return this._destroy();
-    if (this.#instanceId) await this.#api.delete(this.#instanceId);
+    // Mastra's _reset() calls destroy() itself to throw the old instance away, then starts anew.
+    if (this.status !== 'destroying' && !this.#resetting) return this._destroy();
+    const id = this.#instanceId;
+    if (!id) return;
+    if (this.#resetting) {
+      // The next start creates a new instance: like this one when it was attached by ID (there are
+      // no create options then), and under a new Idempotency-Key, or Agent37 would answer with the
+      // deleted instance for 24 hours.
+      if (this.#attached) this.#create.body = await this.#bodyLike(id).catch(() => this.#create.body);
+      this.#create.key = randomUUID();
+    }
+    await this.#api.delete(id);
+    if (this.#resetting) this.#instanceId = undefined;
+  }
+
+  /** Mastra's recreate (its `restart_sandbox` tool, for one): the instance is deleted and the next start makes a new one. */
+  override async _reset(options?: Parameters<MastraSandbox['_reset']>[0]): Promise<void> {
+    this.#resetting = true;
+    try {
+      await super._reset(options);
+    } finally {
+      this.#resetting = false;
+    }
+  }
+
+  /** A create body for an instance like `id`: its template, type, region, size and settings. */
+  async #bodyLike(id: string): Promise<object> {
+    const info = await this.#api.get(id);
+    return instanceCreateBody({
+      template: info.template, type: info.type as 'default' | 'vm' | 'performance', region: info.region as 'us' | 'eu' | 'ap-south',
+      resources: info.resources, name: info.name ?? undefined, metadata: info.metadata ?? undefined, network: info.network,
+      autoSleep: info.auto_sleep, idleTimeoutSeconds: info.auto_sleep ? info.idle_timeout_seconds : undefined,
+      autoWake: info.auto_wake, autoDeleteSeconds: info.auto_delete_seconds ?? undefined,
+    });
   }
 
   override async executeCommand(command: string, args: string[] = [], options: ExecuteCommandOptions = {}): Promise<CommandResult> {
@@ -277,21 +326,17 @@ export class Agent37Sandbox extends MastraSandbox {
     files.forEach(checkFile);
     if (!files.length) return;
     await this.ensureRunning();
-    // A few at a time: each exec is a round trip, and an instance runs up to 48 commands at once.
-    let next = 0;
-    const worker = async () => {
-      while (next < files.length) {
-        checkAbort(options.abortSignal);
-        await upload(this.#run, this.workingDirectory!, files[next++]!, options.abortSignal);
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(6, files.length) }, worker));
+    await eachLimited(files, WRITE_CONCURRENCY, file => {
+      checkAbort(options.abortSignal);
+      return upload(this.#run, this.workingDirectory!, file, options.abortSignal);
+    });
   }
 
   // Through `instance`, so this and `sandbox.instance.url()` share one link per port.
   async #portUrl(port: number): Promise<string | null> {
     // `instance` refuses ports outside `allowPorts`; that, like any refusal, is a null here.
-    if (!isPreviewPort(port) || !this.#instanceId) return null;
+    // Not running: null, as Mastra's contract says. `instance` would start it first.
+    if (!isPreviewPort(port) || !this.#instanceId || this.status !== 'running') return null;
     try {
       const { mode, ttlSeconds, prefix } = this.#preview;
       return mode === 'public'

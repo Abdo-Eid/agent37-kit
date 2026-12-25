@@ -7,7 +7,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import https from 'node:https';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Agent37Instance, deriveFileSecret, signRequest } from '../dist/index.js';
+import { Agent37Instance, FILE_SERVER_VERSION as version, deriveFileSecret, signRequest } from '../dist/index.js';
 
 const key = process.env.AGENT37_API_KEY;
 const master = randomBytes(24).toString('base64url');
@@ -42,7 +42,7 @@ test('the file API, installed on agent37-base', async t => {
   console.log('instance', id);
   try {
     await t.test('create installs the server and gives it this instance\'s secret', async () => {
-      assert.deepEqual(await box.fileApiStatus(), { state: 'ready', version: '0.1.0' });
+      assert.deepEqual(await box.fileApiStatus(), { state: 'ready', version });
       const listed = await box.listProcesses();
       assert.ok(listed.some(p => p.name === 'agent37-files' && p.running && p.port === 3737 && p.restartOnBoot));
       assert.equal((await box.exec('stat -c %a ~/.agent37-kit ~/.agent37-kit/file-secret')).stdout, '700\n600\n');
@@ -99,7 +99,7 @@ test('the file API, installed on agent37-base', async t => {
     await t.test('a secret nobody claimed is refused', async () => {
       const takeover = Buffer.from(JSON.stringify({ secret: 'x'.repeat(40) }));
       assert.equal((await raw(id, 'PUT', '/v1/files/secret', { body: takeover })).body.error.code, 'kit_unclaimed');
-      assert.deepEqual(await box.fileApiStatus(), { state: 'ready', version: '0.1.0' });
+      assert.deepEqual(await box.fileApiStatus(), { state: 'ready', version });
     });
 
     await t.test('without the file server, a folder still downloads over exec', async () => {
@@ -130,7 +130,7 @@ test('the file API, installed on agent37-base', async t => {
     await t.test('a fork gets its own secret', async () => {
       const copy = await box.fork({ metadata: { purpose: 'agent37-kit-test' } });
       try {
-        assert.deepEqual(await copy.fileApiStatus(), { state: 'ready', version: '0.1.0' });
+        assert.deepEqual(await copy.fileApiStatus(), { state: 'ready', version });
         assert.equal(await copy.readFile('keep.txt', 'utf8'), 'the old content');
         const copyId = await copy.id();
         const path = `/v1/files/content?path=${encodeURIComponent('/home/node/site/keep.txt')}`;
@@ -157,7 +157,7 @@ test('the file API, installed on agent37-base', async t => {
         if (state.state === 'ready') break;
         await delay(2000);
       }
-      assert.deepEqual(state, { state: 'ready', version: '0.1.0' });
+      assert.deepEqual(state, { state: 'ready', version });
       assert.equal(await box.readFile('keep.txt', 'utf8'), 'the old content');
     });
   } finally {

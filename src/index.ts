@@ -13,7 +13,7 @@ export {
 export {
   Agent37Api, BLOCKED_PORTS, isPreviewPort,
   type Budget, type ExecOptions, type ExecUser, type InstanceChanges, type InstanceInfo, type Metrics, type Network,
-  type Output, type PortUrl, type TemplateInfo,
+  type Output, type PortUrl, type ResizeResult, type TemplateInfo, type UpdateResult,
 } from './client/api.js';
 export { packFolder } from './client/pack.js';
 export type { FileListEntry, ListFilesOptions, TextEdit } from './client/files.js';

@@ -8,11 +8,12 @@ import { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Agent37Api, Agent37Instance, FILE_SERVER, deriveFileSecret, signRequest } from '../dist/index.js';
+import { Agent37Api, Agent37Instance, FILE_SERVER, FILE_SERVER_VERSION, deriveFileSecret, signRequest } from '../dist/index.js';
 import { mock, output } from './mock.mjs';
 
 const master = 'unit-test-master-secret';
 const unix = process.platform !== 'win32';
+const version = FILE_SERVER_VERSION;
 
 test('the template copy of the file server is the generated text', () => {
   assert.equal(readFileSync(new URL('../templates/builder/file-server.cjs', import.meta.url), 'utf8'), FILE_SERVER);
@@ -40,7 +41,7 @@ function scratch() {
   return { dir, remote: (...parts) => [remote, ...parts].join('/') };
 }
 
-async function startServer(t) {
+async function startServer(t, env = {}) {
   const { dir, remote } = scratch();
   const port = 20000 + Math.floor(Math.random() * 20000);
   writeFileSync(join(dir, 'file-server.cjs'), FILE_SERVER);
@@ -49,6 +50,7 @@ async function startServer(t) {
     env: {
       ...process.env, HOME: home, USERPROFILE: home,
       KIT_FILES_PORT: String(port), KIT_FILES_HOST: '127.0.0.1', KIT_FILES_SECRET_FILE: join(dir, 'state', 'file-secret'),
+      ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -80,14 +82,17 @@ async function setUp(server, id) {
 }
 
 // A raw signed request, to test what the client never sends.
-function raw(url, method, path, { body, secret, hash, sendBytes } = {}) {
+function raw(url, method, path, { body, secret, hash, sendBytes, at } = {}) {
   return new Promise((resolve, reject) => {
     const headers = {};
-    if (secret) headers.Authorization = signRequest(secret, method, path, hash);
+    if (secret) headers.Authorization = signRequest(secret, method, path, hash, at);
     if (hash) headers['Kit-Content-SHA256'] = hash;
     if (body) headers['Content-Length'] = String(body.length);
     const req = http.request(`${url}${path}`, { method, headers }, res => {
       let text = '';
+      // An answer broken off after its headers (a cut archive) is an error, not a hang.
+      res.on('error', reject);
+      res.on('close', () => { if (!res.complete) reject(new Error('answer cut off')); });
       res.on('data', d => { text += d; });
       res.on('end', () => {
         let body = text;
@@ -110,9 +115,9 @@ test('the file server takes its secret once, then serves signed reads and whole 
   const remote = server.remote('site', 'index.html');
 
   const calls = mock(t, output);
-  assert.deepEqual(await box.fileApiStatus(), { state: 'not_ready', version: '0.1.0' });
+  assert.deepEqual(await box.fileApiStatus(), { state: 'not_ready', version });
   claim(server, deriveFileSecret(master, 'aaaaaaaaaa'));
-  assert.deepEqual(await box.setupFileApi(), { state: 'ready', version: '0.1.0' });
+  assert.deepEqual(await box.setupFileApi(), { state: 'ready', version });
   assert.match(calls[0].body.command, /file-claim/, 'one exec writes the claim');
   assert.ok(!calls[0].body.command.includes(deriveFileSecret(master, 'aaaaaaaaaa')), 'the secret itself is never in an exec');
   assert.equal(existsSync(join(server.dir, 'state', 'file-claim')), false, 'a claim is used up');
@@ -151,7 +156,7 @@ test('the file server takes its secret once, then serves signed reads and whole 
   assert.equal((await raw(server.url, 'PUT', '/v1/files/secret', { body: takeover })).body.error.code, 'kit_unclaimed');
   claim(server, 'y'.repeat(40));
   assert.equal((await raw(server.url, 'PUT', '/v1/files/secret', { body: takeover })).body.error.code, 'kit_unclaimed');
-  assert.deepEqual(await box.fileApiStatus(), { state: 'ready', version: '0.1.0' }, 'the secret is unchanged');
+  assert.deepEqual(await box.fileApiStatus(), { state: 'ready', version }, 'the secret is unchanged');
   assert.equal(server.errors(), '');
 });
 
@@ -159,16 +164,76 @@ test('a server with no secret yet takes none without a claim', async t => {
   const server = await startServer(t);
   const body = Buffer.from(JSON.stringify({ secret: 'x'.repeat(40) }));
   assert.equal((await raw(server.url, 'PUT', '/v1/files/secret', { body })).body.error.code, 'kit_unclaimed');
-  assert.deepEqual(await boxFor(server.url, 'aaaaaaaaaa').fileApiStatus(), { state: 'not_ready', version: '0.1.0' });
+  assert.deepEqual(await boxFor(server.url, 'aaaaaaaaaa').fileApiStatus(), { state: 'not_ready', version });
+});
+
+test('a wrong secret leaves the claim, and sending the stored secret again succeeds', async t => {
+  const server = await startServer(t);
+  const secret = deriveFileSecret(master, 'aaaaaaaaaa');
+  const claimFile = join(server.dir, 'state', 'file-claim');
+  claim(server, secret);
+  const wrong = Buffer.from(JSON.stringify({ secret: 'x'.repeat(40) }));
+  assert.equal((await raw(server.url, 'PUT', '/v1/files/secret', { body: wrong })).body.error.code, 'kit_unclaimed');
+  assert.ok(existsSync(claimFile), 'another user guessing can\'t use the claim up');
+  const right = Buffer.from(JSON.stringify({ secret }));
+  assert.equal((await raw(server.url, 'PUT', '/v1/files/secret', { body: right })).status, 200);
+  assert.equal(existsSync(claimFile), false, 'a matching secret uses it');
+  assert.equal((await raw(server.url, 'PUT', '/v1/files/secret', { body: right })).status, 200, 'a resend after a lost answer');
+  assert.equal((await raw(server.url, 'PUT', '/v1/files/secret', { body: wrong })).body.error.code, 'kit_unclaimed');
+  assert.deepEqual(await boxFor(server.url, 'aaaaaaaaaa').fileApiStatus(), { state: 'ready', version });
+});
+
+test('an upload\'s signature lasts longer by its size, a read\'s does not', async t => {
+  const server = await startServer(t);
+  mock(t, output);
+  await setUp(server, 'aaaaaaaaaa');
+  const secret = deriveFileSecret(master, 'aaaaaaaaaa');
+  const path = `/v1/files/content?path=${encodeURIComponent(server.remote('late.bin'))}`;
+  const at = Date.now() - 400_000; // signed 400 s ago: past 5 minutes
+  const small = Buffer.from('small');
+  const smallHash = createHash('sha256').update(small).digest('hex');
+  assert.equal((await raw(server.url, 'PUT', path, { body: small, secret, hash: smallHash, at })).body.error.code, 'kit_unauthorized');
+  const big = Buffer.alloc(8 * 1024 * 1024, 1); // 128 more seconds
+  const bigHash = createHash('sha256').update(big).digest('hex');
+  assert.equal((await raw(server.url, 'PUT', path, { body: big, secret, hash: bigHash, at })).status, 201);
+  assert.equal((await raw(server.url, 'GET', path, { secret, at })).status, 401, 'a read gets no extra time');
+});
+
+test('reads send only what content-length promised, and modes are permission bits only', async t => {
+  const server = await startServer(t);
+  mock(t, output);
+  const box = boxFor(server.url, 'aaaaaaaaaa');
+  await setUp(server, 'aaaaaaaaaa');
+  await box.writeFile(server.remote('empty.txt'), '');
+  assert.equal(await box.readFile(server.remote('empty.txt'), 'utf8'), '');
+  const secret = deriveFileSecret(master, 'aaaaaaaaaa');
+  const body = Buffer.from('#!/bin/sh\n');
+  const hash = createHash('sha256').update(body).digest('hex');
+  const at = (mode) => `/v1/files/content?path=${encodeURIComponent(server.remote('run.sh'))}&mode=${mode}`;
+  assert.equal((await raw(server.url, 'PUT', at('4755'), { body, secret, hash })).body.error.code, 'validation_error');
+  assert.equal((await raw(server.url, 'PUT', at('755'), { body, secret, hash })).status, 201);
+  if (unix) assert.equal(statSync(join(server.dir, 'run.sh')).mode & 0o7777, 0o755);
+});
+
+test('an archive that tar can\'t make breaks that answer, not the server', async t => {
+  const empty = mkdtempSync(join(tmpdir(), 'kit-no-tar-'));
+  t.after(() => rmSync(empty, { recursive: true, force: true }));
+  const server = await startServer(t, { PATH: empty, Path: empty });
+  mock(t, output);
+  await setUp(server, 'aaaaaaaaaa');
+  mkdirSync(join(server.dir, 'site'), { recursive: true });
+  const secret = deriveFileSecret(master, 'aaaaaaaaaa');
+  await assert.rejects(raw(server.url, 'GET', `/v1/files/archive?path=${encodeURIComponent(server.remote('site'))}`, { secret }));
+  assert.equal((await fetch(`${server.url}/v1/files/kit`)).status, 200, 'the server still answers');
 });
 
 test('a fork starts with its parent\'s secret and gets its own through a new claim', async t => {
   const server = await startServer(t);
   mock(t, output, output);
   await setUp(server, 'aaaaaaaaaa');
-  assert.deepEqual(await boxFor(server.url, 'bbbbbbbbbb').fileApiStatus(), { state: 'not_ready', version: '0.1.0' });
-  assert.deepEqual(await setUp(server, 'bbbbbbbbbb'), { state: 'ready', version: '0.1.0' });
-  assert.deepEqual(await boxFor(server.url, 'aaaaaaaaaa').fileApiStatus(), { state: 'not_ready', version: '0.1.0' });
+  assert.deepEqual(await boxFor(server.url, 'bbbbbbbbbb').fileApiStatus(), { state: 'not_ready', version });
+  assert.deepEqual(await setUp(server, 'bbbbbbbbbb'), { state: 'ready', version });
+  assert.deepEqual(await boxFor(server.url, 'aaaaaaaaaa').fileApiStatus(), { state: 'not_ready', version });
 });
 
 test('the file API refuses to run as root', async () => {

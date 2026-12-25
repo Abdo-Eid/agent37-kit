@@ -452,3 +452,47 @@ test('filesystem grep parses ripgrep JSON and defers to Mastra when ripgrep is m
   assert.match(calls[1].body.command, /rg --json .* -s -C 1 -e 'foo' -- '\/home\/node\/src'/);
   await assert.rejects(fs.grep(options), UnsupportedGrepPatternError);
 });
+
+test('getPortUrl gives null, and starts nothing, while the sandbox is not running', async t => {
+  const calls = mock(t);
+  const sandbox = new Agent37Sandbox({ apiKey, instanceId: id });
+  assert.equal(await sandbox.networking.getPortUrl(5173), null);
+  assert.equal(calls.length, 0);
+});
+
+test('_reset() deletes an attached instance and the next start makes one like it, under a new key', async t => {
+  const info = {
+    id, status: 'running', template: 'site', type: 'default', region: 'us', resources: { cpu: 2, memory: 4, disk: 10 },
+    name: 'proj', metadata: { p: '1' }, network: 'deny-all', auto_sleep: true, idle_timeout_seconds: 600,
+    auto_wake: true, auto_delete_seconds: null,
+  };
+  const fresh = 'zz12cd34ef';
+  const calls = mock(t, { id, status: 'running' }, info, { id, deleted: true }, { id: fresh, status: 'running' });
+  const sandbox = new Agent37Sandbox({ apiKey, instanceId: id });
+  await sandbox._start();
+  await sandbox._reset();
+  assert.equal(sandbox.status, 'stopped');
+  assert.equal(sandbox.instanceId, undefined);
+  await sandbox._start();
+  assert.equal(sandbox.instanceId, fresh);
+  const create = calls[3];
+  assert.equal(create.method, 'POST');
+  assert.equal(create.url, control);
+  assert.deepEqual(create.body, {
+    template: 'site', type: 'default', region: 'us', resources: { cpu: 2, memory: 4, disk: 10 }, name: 'proj',
+    metadata: { p: '1' }, network: 'deny-all', auto_sleep: true, idle_timeout_seconds: 600, auto_wake: true,
+  });
+  assert.ok(create.headers['Idempotency-Key']);
+});
+
+test('_reset() of a created sandbox makes the next one under a new Idempotency-Key', async t => {
+  const fresh = 'zz12cd34ef';
+  const calls = mock(t, { id, status: 'running' }, { id, deleted: true }, { id: fresh, status: 'running' });
+  const sandbox = new Agent37Sandbox({ apiKey });
+  await sandbox._start();
+  await sandbox._reset();
+  await sandbox._start();
+  assert.equal(sandbox.instanceId, fresh);
+  assert.notEqual(calls[2].headers['Idempotency-Key'], calls[0].headers['Idempotency-Key']);
+  assert.deepEqual(calls[2].body, calls[0].body);
+});

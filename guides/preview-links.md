@@ -27,7 +27,7 @@ The lifetime is a trade-off: a link can't be revoked, and the app's own scripts 
 
 ## A preview wakes a sleeping instance
 
-Opening a preview link of a sleeping instance wakes it (`auto_wake` is on by default). Measured with a Vite + React app: awake, the page and a module answered in 1.2 s; asleep, the first hit woke the instance and both answered 200 in 1.1-7 s across runs, served by the same Vite process as before the nap, and the instance was `running` again. A stopped instance does not wake this way; requests get `503 wake_failed` until you start it. So let idle projects sleep, not stop.
+Opening a preview link of a sleeping instance wakes it (`auto_wake` is on by default). Measured with a Vite + React app: awake, the page and a module answered in 1.2 s; asleep, the first hit woke the instance and both answered 200 in 1.1-7 s across runs, served by the same Vite process as before the nap, and the instance was `running` again. A stopped instance does not wake this way; a link to it answers `502 container_unreachable` until you start it (measured 2026-12-25; the bare `{id}-{port}` host without a key answers 401). So let idle projects sleep, not stop.
 
 ## A link is a password
 
@@ -41,23 +41,33 @@ A link's secret is bound to its port: we checked that the secret for port 3000 d
 
 ## Link only your app's ports
 
-An image can run its own services behind the edge. The base image runs a terminal on 7681, and agent images also run a file browser on 8080, a dashboard on 9119 and a gateway on 3737, with no login of their own (see custom-templates.md). The signed link is their only gate. So the safe rule is an allowlist, not a blocklist:
+An image can run its own services behind the edge. Per Agent37's urls page:
+
+| Template | Ports |
+| --- | --- |
+| `agent37-base` | 7681 (terminal); no default port |
+| hermes | 9119 (dashboard), 7681 (terminal), 8080 (file browser) |
+| openclaw | 18789 (dashboard), 7681, 8080 |
+| claude-code, codex, grok, opencode, pi | 7681, 8080; no dashboard |
+| n8n | 5678 only |
+
+Agent images also run Agent37's gateway on 3737. These services have no login of their own (checked on the Hermes image, see [custom templates](custom-templates.md#what-an-agent-image-runs-on-its-own)), so the signed link is their only gate. So the safe rule is an allowlist, not a blocklist:
 
 - `Agent37Instance` takes `allowPorts`: a list (`[5173, 3000]`) or a check, such as "a process of mine serves this port" (`processStatus`).
-- `Agent37Sandbox` takes `preview: { ports: [...] }` for `getPortUrl`, and passes it on to `sandbox.instance`.
+- `Agent37Sandbox` takes `allowPorts` too (a list only) for `getPortUrl`, and passes it on to `sandbox.instance`.
 - The example tools link only ports their `start_server` started, and refuse any other port even when something answers there.
 
 ## Never expose port 7681
 
-`agent37-base` and the agent images run a browser terminal on port 7681: `ttyd -W`, a writable bash as the default user. Agent37's templates repository shows this is on purpose (`AGENT37_TERMINAL_PORT`), and Agent37 will make a signed link for it if asked. Whoever holds that link has a shell in the instance. The client in this repo refuses to make a link for 7681, 22022 (SSH), 22023 (the dashboard terminal) or 3737 before any request is made, whatever `allowPorts` says:
+`agent37-base` and the agent images (n8n aside) run a browser terminal on port 7681: `ttyd -W`, a writable bash as the default user. Agent37's templates repository shows this is on purpose (`AGENT37_TERMINAL_PORT`), and Agent37 will make a signed link for it if asked. Whoever holds that link has a shell in the instance. The client in this repo refuses to make a link for 7681, 22022 (SSH), 22023 (the dashboard terminal) or 3737 before any request is made, whatever `allowPorts` says:
 
 ```ts
 export const BLOCKED_PORTS = new Set([3737, 7681, 22022, 22023]);
 ```
 
-3737 is the instance's own API port: Agent37's gateway on agent images, whose file routes have no lock of their own, or the kit's file server where you run one. `https://{id}.agent37.app` reaches it only with the API key; a signed link would skip the key.
+3737 is the instance's own API port: Agent37's gateway on agent images, whose file routes have no lock of their own, or the kit's file server where you run one. `https://{id}.agent37.app` reaches it only with the API key, but a signed link opens whatever runs on its port, 3737 included (confirmed by Agent37). Their advice is the rule this client follows: if your users or agents can choose the port, only allow the ports your own app serves.
 
-If you build your own template without the terminal (see custom-templates.md), the port is free, but keep it blocked unless you need it.
+If you build your own template without the terminal (see [custom templates](custom-templates.md)), the port is free, but keep it blocked unless you need it.
 
 ## What the edge changes
 

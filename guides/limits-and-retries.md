@@ -1,9 +1,10 @@
 # Limits and retries
 
-Every approach in this repo talks to two Agent37 hosts with one API key:
+This repo talks to Agent37 at three addresses with one API key:
 
 - `https://api.agent37.com/v1` creates, starts, stops and deletes instances and makes preview links. It takes `Authorization: Bearer <key>`.
 - `https://sandbox.agent37.app/v1/instances/{id}/exec` runs a command. It takes `X-Agent37-Key: <key>`.
+- `https://{id}-{port}.agent37.app` is the instance's own address, which the file API uses (port 3737). It takes `X-Agent37-Key: <key>`.
 
 ## The numbers that shape the code
 
@@ -11,7 +12,7 @@ Every approach in this repo talks to two Agent37 hosts with one API key:
 | --- | --- | --- |
 | Exec request body | 1 MB | A command and everything in it (file content, edits) must fit. Larger files go in pieces. |
 | Exec stdout / stderr | 512 KB each, then `truncated: true` | Never trust cut output as data. Large reads go in chunks; a shell tool for a model can show cut output with a note. |
-| One process argument on Linux | 128 KiB (`MAX_ARG_STRLEN`) | Agent37 doesn't pass your command as one argument, but if *you* wrap it (`python3 -c "<command>"`), you hit this. Pass large input on stdin. |
+| One process argument on Linux | 128 KiB (`MAX_ARG_STRLEN`) | Agent37 runs your command as `sh -c` with the text split across several arguments, so an exec doesn't hit this, though the text is still in the process's arguments ([readable by other users](untrusted-code.md#code-you-dont-trust-at-all)). If *you* wrap it (`python3 -c "<command>"`), you hit the limit. Pass large input on stdin. |
 | Exec wait | up to 900 s, then 504 | A 504 does not mean the command stopped. |
 | `idle_timeout_seconds` | 300 to 259200 | 300 s is the cheapest setting that still sleeps. |
 

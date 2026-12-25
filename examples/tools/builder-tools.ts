@@ -76,14 +76,17 @@ export function builderTools(instance: Agent37Instance, options: BuilderToolsOpt
     execute: async ({ command }) => {
       const id = randomUUID();
       const script = `${command}\n`;
-      // A command too big to travel inside one exec goes up as a file first.
-      const inline = Buffer.byteLength(script) < 600_000;
-      if (!inline) await instance.writeFile(`/home/node/.cache/agent37-kit/out/${id}.sh`, script);
+      // A command too big to travel inside one exec (1 MB, measured as sent: quoted, then
+      // JSON-escaped) goes up as a file first, staged in the project folder under a hidden name.
+      const quoted = quote(script);
+      const inline = Buffer.byteLength(JSON.stringify(quoted)) < 600_000;
+      const staged = `${folder}/.agent37-${id}.sh`;
+      if (!inline) await instance.writeFile(staged, script);
       const report = [
         `O="$HOME/.cache/agent37-kit/out/${id}"; mkdir -p "\${O%/*}"`,
         // Saved output doesn't pile up: older than a day goes, and at most the 20 newest stay.
         'find "${O%/*}" -type f -mmin +1440 -delete 2>/dev/null; ls -t "${O%/*}" | tail -n +21 | sed "s|^|${O%/*}/|" | xargs -r rm -f',
-        ...(inline ? [`printf '%s' ${quote(script)} > "$O.sh"`] : []),
+        inline ? `printf '%s' ${quoted} > "$O.sh"` : `mv -f -- ${quote(staged)} "$O.sh"`,
         // Bounded, so a command that never ends (a dev server started here) can't hold the turn.
         'timeout -k 5 600 sh "$O.sh" > "$O.out" 2> "$O.err" < /dev/null; C=$?; rm -f "$O.sh"',
         `part() { if [ "$2" -le ${maxOutput} ]; then base64 -w0 "$1"; else { head -c ${half} "$1"; printf '\\n…\\n'; tail -c ${half} "$1"; } | base64 -w0; fi; }`,

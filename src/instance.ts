@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { Agent37Error } from './errors.js';
 import {
-  Agent37Api, isPreviewPort, validateId,
+  Agent37Api, checkTemplateRef, isPreviewPort, validateId,
   type Budget, type ExecOptions, type ExecUser, type InstanceChanges, type InstanceInfo, type Metrics, type Network, type Output,
   type PortUrl, type TemplateInfo,
 } from './client/api.js';
@@ -21,7 +21,9 @@ import {
 } from './client/files.js';
 import { quote } from './client/shell.js';
 import { FILE_SERVER, FILE_SERVER_VERSION } from './client/file-server.js';
-import { FILE_API_PORT, FileApiClient, claimScript, deriveFileSecret, isUnavailable, type FileApiState } from './client/file-api.js';
+import {
+  FILE_API_PORT, FileApiClient, claimScript, deriveFileSecret, isOutsideRoot, isUnavailable, type FileApiState,
+} from './client/file-api.js';
 import type { Readable } from 'node:stream';
 
 export interface InstanceOptions {
@@ -40,8 +42,8 @@ export interface InstanceOptions {
   /**
    * Which ports `url()` and `publicUrl()` may make links for (3737, 7681, 22022 and
    * 22023 never): a list, or a check that may ask the instance. Default: any
-   * other port. On agent images, set it: they run a file browser, a dashboard
-   * and a gateway behind the edge with no login of their own.
+   * other port. On agent images, set it: they run a file browser on 8080 (and
+   * some a dashboard) behind the edge with no login of their own.
    */
   allowPorts?: number[] | ((port: number) => boolean | Promise<boolean>);
   /** Where links are kept for reuse. Default: this object's memory. See {@link UrlStore}. */
@@ -81,6 +83,7 @@ export interface CreateInstanceOptions extends Omit<InstanceOptions, 'id' | 'api
   /** A label shown in the Agent37 dashboard. */
   name?: string;
   type?: 'default' | 'vm' | 'performance';
+  /** `eu` and `ap-south` need `type: 'vm'` or `'performance'`. */
   region?: 'us' | 'eu' | 'ap-south';
   resources?: { cpu?: number; memory?: number; disk?: number };
   /** Default `true`, with Agent37's minimum idle timeout of 300 s: an idle instance costs only its disk. */
@@ -106,7 +109,8 @@ export interface CreateInstanceOptions extends Omit<InstanceOptions, 'id' | 'api
   /**
    * Environment of the instance itself, set at create. It replaces Agent37's
    * own variables in every process: `{ AGENT37_MANAGED_TOKEN: 'none', … }`
-   * keeps the platform tokens out (guides/untrusted-code.md).
+   * keeps the platform tokens out (guides/untrusted-code.md). A few names
+   * are reserved and refused with 400; the tokens are not among them.
    */
   instanceEnv?: Record<string, string>;
   signal?: AbortSignal;
@@ -117,14 +121,14 @@ export interface InstanceSettings {
   name?: string | null;
   /** Merged into the stored metadata; `null` clears it. */
   metadata?: Record<string, string> | null;
-  /** Set (or with `null` unset) environment variables, effective on the next start, restart, update or resize. */
+  /** Set (or with `null` unset) environment variables, effective on the next start, restart, update or resize of CPU or memory. */
   env?: Record<string, string | null>;
   autoSleep?: boolean;
   idleTimeoutSeconds?: number;
   autoWake?: boolean;
   /** Delete the instance once it has stayed asleep or stopped this long; `null` turns it off. */
   autoDeleteSeconds?: number | null;
-  /** Applies within seconds, without a restart. */
+  /** Applies within a minute, without a restart. */
   network?: Network;
 }
 
@@ -176,15 +180,93 @@ export function maskSecret(url: string): string {
   return masked === url ? '(hidden)' : masked;
 }
 
-const WRITE_CONCURRENCY = 6;
+/** Files written at once by `writeFiles`: each exec is a round trip, and an instance runs up to 48 commands at once. */
+export const WRITE_CONCURRENCY = 6;
 
 /** The process name `fileApi: 'install'` runs the file server under. */
 export const FILE_SERVER_PROCESS = 'agent37-files';
 
-function checkWorkingDirectory(path: string) {
-  if (!posix.isAbsolute(path) || path.includes('\0')) {
+/** Throws unless `path` is an absolute Linux path. */
+export function checkWorkingDirectory(path: string): void {
+  if (typeof path !== 'string' || !posix.isAbsolute(path) || path.includes('\0')) {
     throw new Agent37Error('workingDirectory must be an absolute Linux path', 'INVALID_ARGUMENT');
   }
+}
+
+/** Run `work` on each item, `limit` at a time; the first failure stops new work and is thrown. */
+export async function eachLimited<T>(items: readonly T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (!failed && next < items.length) {
+      try {
+        await work(items[next++]!);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
+/** The file server's secret for an instance ID, from `fileSecret` or AGENT37_KIT_FILE_MASTER. Throws if there is neither. */
+function fileSecretSource(options: Pick<InstanceOptions, 'fileApi' | 'fileSecret'>): InstanceOptions['fileSecret'] {
+  if ((options.fileApi ?? 'off') === 'off') return undefined;
+  const master = process.env.AGENT37_KIT_FILE_MASTER;
+  if (!options.fileSecret && !master) {
+    throw new Agent37Error('fileApi needs fileSecret, or AGENT37_KIT_FILE_MASTER in the environment', 'INVALID_ARGUMENT');
+  }
+  return options.fileSecret ?? (instanceId => deriveFileSecret(master!, instanceId));
+}
+
+/** The create options `instanceCreateBody` turns into Agent37's request body. */
+export interface CreateBodyOptions {
+  template?: string;
+  name?: string;
+  type?: CreateInstanceOptions['type'];
+  region?: CreateInstanceOptions['region'];
+  resources?: CreateInstanceOptions['resources'];
+  metadata?: Record<string, string>;
+  network?: Network;
+  env?: Record<string, string>;
+  autoSleep?: boolean;
+  idleTimeoutSeconds?: number;
+  autoWake?: boolean;
+  autoDeleteSeconds?: number;
+  budget?: CreateInstanceOptions['budget'];
+}
+
+/**
+ * The body of `POST /v1/instances`. Auto-sleep is on by default with
+ * Agent37's minimum idle timeout, 300 s (Agent37's own default is 900).
+ * https://www.agent37.com/docs/agents-api/instances/create.md
+ */
+export function instanceCreateBody(options: CreateBodyOptions): object {
+  const template = options.template ?? 'agent37-base';
+  checkTemplateRef(template);
+  const autoSleep = options.autoSleep ?? true;
+  return {
+    template, name: options.name, type: options.type, region: options.region,
+    resources: options.resources && { ...options.resources }, metadata: options.metadata && { ...options.metadata },
+    network: options.network, env: options.env && { ...options.env },
+    auto_sleep: autoSleep, idle_timeout_seconds: options.idleTimeoutSeconds ?? (autoSleep ? 300 : undefined),
+    auto_wake: options.autoWake, auto_delete_seconds: options.autoDeleteSeconds,
+    ...(options.budget && { budget: {
+      monthly_cap_micros: options.budget.monthlyCapMicros, credit_micros: options.budget.creditMicros,
+    } }),
+  };
+}
+
+/** `work`'s result, or the abort of `signal` if that comes first (`work` itself goes on). */
+function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
 }
 
 /** Run `step`; if it fails, say which instance (created and billed) it failed for. */
@@ -212,6 +294,7 @@ export class Agent37Instance {
   readonly #fileApiMode: 'off' | 'baked' | 'install';
   readonly #fileApiUrl?: string;
   #fileSecret?: (instanceId: string) => string | Promise<string>;
+  #probing?: Promise<FileApiState>;
   /** What the last look at port 3737 found, and when (ms). Rechecked a minute after "absent". */
   #fileState: { state: FileApiState; at: number } | undefined;
   #fileClient?: Promise<FileApiClient>;
@@ -224,26 +307,19 @@ export class Agent37Instance {
    */
   static async create(options: CreateInstanceOptions = {}): Promise<Agent37Instance> {
     const api = new Agent37Api(options.apiKey ?? process.env.AGENT37_API_KEY);
+    // Every option is checked before the instance exists: after the create, it is billed.
     checkWorkingDirectory(options.workingDirectory ?? '/home/node');
-    const { autoSleep = true } = options;
+    fileSecretSource(options);
     const created = await api.instance({
       key: options.idempotencyKey ?? randomUUID(),
-      body: {
-        template: options.template ?? 'agent37-base', name: options.name, type: options.type, region: options.region,
-        resources: options.resources, metadata: options.metadata, network: options.network, env: options.instanceEnv,
-        auto_sleep: autoSleep, idle_timeout_seconds: options.idleTimeoutSeconds ?? (autoSleep ? 300 : undefined),
-        auto_wake: options.autoWake, auto_delete_seconds: options.autoDeleteSeconds,
-        ...(options.budget && { budget: {
-          monthly_cap_micros: options.budget.monthlyCapMicros, credit_micros: options.budget.creditMicros,
-        } }),
-      },
+      body: instanceCreateBody({ ...options, env: options.instanceEnv }),
     });
     const instance = new Agent37Instance({ ...options, api, id: created.id });
     await whileNamingInstance(created.id, async () => {
       await api.waitUntilRunning(created.id, created.status, options.signal);
       if (options.workingDirectory) await instance.exec(`mkdir -p -- ${quote(options.workingDirectory)}`, { cwd: '/' });
     });
-    // A file server that doesn't come up leaves exec in charge; fileApiStatus() says why.
+    // A file server that doesn't come up leaves exec in charge; fileApiStatus() says what answers on its port.
     if ((options.fileApi ?? 'off') !== 'off') await instance.setupFileApi(options.signal).catch(() => undefined);
     return instance;
   }
@@ -262,13 +338,7 @@ export class Agent37Instance {
     this.#urlStore = options.urlStore ?? new Map<string, PortLink>();
     this.#fileApiMode = options.fileApi ?? 'off';
     this.#fileApiUrl = options.fileApiUrl;
-    if (this.#fileApiMode !== 'off') {
-      const master = process.env.AGENT37_KIT_FILE_MASTER;
-      if (!options.fileSecret && !master) {
-        throw new Agent37Error('fileApi needs fileSecret, or AGENT37_KIT_FILE_MASTER in the environment', 'INVALID_ARGUMENT');
-      }
-      this.#fileSecret = options.fileSecret ?? (instanceId => deriveFileSecret(master!, instanceId));
-    }
+    this.#fileSecret = fileSecretSource(options);
   }
 
   /** The instance ID. */
@@ -341,8 +411,7 @@ export class Agent37Instance {
         await http.write(target, Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8'), signal);
         return;
       } catch (error) {
-        if (!isUnavailable(error)) throw error;
-        this.#fileApiDown();
+        this.#httpFailed(error);
       }
     }
     return writeFile(this.#run, target, content, signal);
@@ -365,11 +434,10 @@ export class Agent37Instance {
       try {
         buffer = await http.read(target, signal);
       } catch (error) {
-        if (!isUnavailable(error)) throw error;
-        this.#fileApiDown();
+        this.#httpFailed(error);
       }
     }
-    buffer ??= await readFile(this.#run, target);
+    buffer ??= await readFile(this.#run, target, signal);
     return encoding ? buffer.toString(encoding) : buffer;
   }
 
@@ -387,32 +455,44 @@ export class Agent37Instance {
       try {
         return await http.archive(target, options);
       } catch (error) {
-        if (!isUnavailable(error)) throw error;
-        this.#fileApiDown();
+        this.#httpFailed(error);
       }
     }
+    // The same leave-outs as the file server's archive route.
     const skip = options.skip ?? ['node_modules', '.git'];
-    const excludes = ['.agent37-kit', '.agent37', '.agent37-*', ...skip, ...(options.includeHidden === false ? ['.[!.]*'] : [])]
+    const excludes = ['.agent37', '.agent37-*', ...skip, ...(options.includeHidden === false ? ['.[!.]*'] : [])]
       .map(name => `--exclude=${quote(name)}`).join(' ');
-    const file = `.cache/agent37-kit/${randomUUID()}.tar.gz`;
-    const built = await this.#run(`mkdir -p "$HOME/.cache/agent37-kit" && cd ${quote(posix.dirname(target))} && ` +
-      `tar -czf "$HOME/${file}" ${excludes} -- ${quote(posix.basename(target) || '.')}; c=$?; [ $c -le 1 ] || exit $c`, options.signal);
+    const name = `${randomUUID()}.tar.gz`;
+    const { signal } = options;
+    // Built in the home folder (not /tmp, which lives in memory), and printed with its full path.
+    const built = await this.#run(`D="$HOME/.cache/agent37-kit"; mkdir -p "$D" && cd ${quote(posix.dirname(target))} && ` +
+      `{ tar -czf "$D/${name}" ${excludes} -- ${quote(posix.basename(target) || '.')}; c=$?; ` +
+      `[ $c -le 1 ] || { rm -f "$D/${name}"; exit $c; }; } && printf %s "$D/${name}"`, signal);
     if (built.exit_code !== 0) throw new Agent37Error(`Could not pack ${target}: ${built.stderr.trim().slice(0, 300)}`, 'READ_FAILED');
+    const archive = built.stdout;
     try {
       const { Readable } = await import('node:stream');
-      return Readable.from([await readFile(this.#run, `${(await this.#run('printf %s "$HOME"')).stdout}/${file}`)]);
+      return Readable.from([await readFile(this.#run, archive, signal)]);
     } finally {
-      await this.#run(`rm -f "$HOME/${file}"`).catch(() => undefined);
+      await this.#run(`rm -f -- ${quote(archive)}`).catch(() => undefined);
     }
   }
 
   // ---- the file server (DECISIONS.md, "The file API") ----
 
   #client(): Promise<FileApiClient> {
-    return this.#fileClient ??= this.#id().then(id => new FileApiClient(this.api, id, async keyId => this.#fileSecret!(keyId), this.#fileApiUrl));
+    return this.#fileClient ??= this.#id().then(id =>
+      new FileApiClient(this.api, id, async instanceId => this.#fileSecret!(instanceId), this.#fileApiUrl));
   }
 
-  #fileApiDown(): void {
+  /**
+   * After a file API call failed: return to use exec for this one, or throw a
+   * real failure. A path outside the server's root goes through exec and
+   * leaves the server in use; an unavailable server is set aside for a minute.
+   */
+  #httpFailed(error: unknown): void {
+    if (isOutsideRoot(error)) return;
+    if (!isUnavailable(error)) throw error;
     this.#fileState = { state: { state: 'absent' }, at: Date.now() };
   }
 
@@ -423,10 +503,16 @@ export class Agent37Instance {
     if (known?.state.state === 'ready') return this.#client();
     if (known?.state.state === 'gateway') return null;
     if (known && Date.now() - known.at < 60_000) return null;
-    const client = await this.#client();
-    const state = await client.probe(signal).catch((): FileApiState => ({ state: 'absent' }));
-    this.#fileState = { state, at: Date.now() };
-    return state.state === 'ready' ? client : null;
+    // One look shared by every call that needs it (writeFiles starts six at once). It runs without
+    // any one caller's signal, so a cancelled call doesn't record the server as absent; each
+    // caller still stops waiting on its own signal.
+    this.#probing ??= this.#client()
+      .then(client => client.probe())
+      .catch((): FileApiState => ({ state: 'absent' }))
+      .then(state => { this.#fileState = { state, at: Date.now() }; return state; })
+      .finally(() => { this.#probing = undefined; });
+    const state = await untilAborted(this.#probing, signal);
+    return state.state === 'ready' ? this.#client() : null;
   }
 
   /**
@@ -512,15 +598,8 @@ export class Agent37Instance {
 
   /** Write many files, six at a time. Each exec is a round trip, so this is several times faster than one by one. */
   async writeFiles(files: Array<{ path: string; content: string | Buffer }>, signal?: AbortSignal): Promise<void> {
-    const paths = files.map(f => this.resolve(f.path));
-    let next = 0;
-    const worker = async () => {
-      while (next < files.length) {
-        const i = next++;
-        await this.writeFile(paths[i]!, files[i]!.content, signal);
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(WRITE_CONCURRENCY, files.length) }, worker));
+    const resolved = files.map(f => ({ path: this.resolve(f.path), content: f.content }));
+    await eachLimited(resolved, WRITE_CONCURRENCY, file => this.writeFile(file.path, file.content, signal));
   }
 
   /**
@@ -714,27 +793,33 @@ export class Agent37Instance {
   }
 
   /**
-   * Change CPU, memory or disk (GB; disk only grows). The container is
-   * recreated, so processes stop; ones started with `restartOnBoot` come back.
+   * Change CPU, memory or disk (GB; disk only grows), and wait until it runs
+   * again. A CPU or memory change recreates the container, so processes stop
+   * (ones started with `restartOnBoot` come back); growing only the disk
+   * normally leaves them running. A move to another host takes about a couple
+   * of minutes per 10 GB of disk, so this waits up to 30 minutes.
    * https://www.agent37.com/docs/agents-api/instances/resize.md
    */
   async resize(resources: { cpu?: number; memory?: number; disk?: number }, signal?: AbortSignal): Promise<InstanceInfo> {
     const id = await this.#id();
     const result = await this.api.resize(id, resources);
-    await this.api.waitUntilRunning(id, result.status, signal);
+    await this.api.waitUntilRunning(id, result.status, signal, 1800);
     return this.api.get(id);
   }
 
   /**
-   * Move to the template's newest revision, or to `template` (`name@2` pins or
-   * rolls back). Files under the disk's mount path (`/home/node`) stay;
-   * everything else is reset to the image, and processes stop.
+   * Pull the template's image again, or move to `template` (`name@2` pins or
+   * rolls back; without it a pinned instance stays on its pin). A running
+   * instance is recreated and this waits until it runs: files under the
+   * disk's mount path (`/home/node`) stay, everything else is reset to the
+   * image, and processes stop. A stopped instance stays stopped and uses the
+   * new image when it next starts.
    * https://www.agent37.com/docs/agents-api/instances/update.md
    */
   async update(template?: string, signal?: AbortSignal): Promise<InstanceInfo> {
     const id = await this.#id();
     const result = await this.api.update(id, template);
-    await this.api.waitUntilRunning(id, result.status, signal);
+    if (result.status !== 'stopped') await this.api.waitUntilRunning(id, result.status, signal);
     return this.api.get(id);
   }
 

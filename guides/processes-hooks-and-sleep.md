@@ -6,19 +6,21 @@ A coding agent starts things that never finish: `npm run dev`, a watcher, a long
 
 | Event | Processes | Files |
 | --- | --- | --- |
-| Auto-sleep or `sleep()`, then wake | Frozen and resumed. A server is still up after wake, and the same process serves it (measured with Vite). | Kept |
-| Stop, then start | Gone. `/tmp` is wiped too. | Kept |
+| Auto-sleep or `sleep()`, then wake | Frozen and resumed. A server is still up after wake, and the same process serves it (measured with Vite). If the wake can't restore memory, they are gone (below). | Kept |
+| Stop, then start | Gone | Kept under `~/`; `/tmp` is wiped |
 | Template update (`POST /instances/{id}/update`) | Gone | Kept under `/home/node`; the OS layer is replaced |
 
-Boot hooks run on boot only, not on a wake: a wake resumes the processes as they were, so there's nothing to restart.
+Boot hooks run on boot only. A wake usually resumes the processes as they were, so there's nothing to restart. A wake that can't restore memory boots fresh instead (Agent37's `status_reason` is `memory_not_restored`): processes are gone and `post-restart.sh` runs, as after a start.
+
+On `/tmp`, measured 2026-12-25: it is a 4 GB tmpfs (held in memory, so big files there use RAM), and it was empty after stop and start while `~/` kept its files. Agent37's lifecycle page says files anywhere survive; our measurement says `/tmp` doesn't.
 
 Sleep is what makes an idle project cheap: a sleeping instance pays only for its disk. Agent37's idle timer is usually the right judge of when (see "Let projects sleep on Agent37's timer" in [platform patterns](platform-patterns.md)); `instance.sleep()` (`POST /v1/instances/{id}/sleep`, 1.5 s measured) is for when you know nobody needs it, such as a closed project.
 
-Auto-sleep counts only traffic: exec requests and requests to a URL of the instance. A background job writing to disk is not activity. We measured an instance with `idle_timeout_seconds: 300` fall asleep 439 s after the last exec while a loop was still writing every second; the loop froze for the whole nap and resumed on wake. So a ten-minute build started in the background is paused halfway unless something keeps the instance busy. Either poll it (each exec counts as activity) or create the instance with a longer `idle_timeout_seconds` for that work.
+Auto-sleep counts only traffic ([what counts](platform-patterns.md#let-projects-sleep-on-agent37s-timer)), so a ten-minute build started in the background is paused halfway unless you poll it (each exec is activity) or give the instance a longer `idle_timeout_seconds` for that work.
 
 ## Starting a process: one request that knows whether it worked
 
-Agent37's exec has `background: true`, which returns a process ID, but it throws the output away and can't tell you whether a server came up. `instance.startProcess(name, command, { cwd, port })` does it in one request:
+Agent37's exec has `background: true`, which returns a process ID, but the output is discarded unless the command redirects it itself, and it can't tell you whether a server came up. `instance.startProcess(name, command, { cwd, port })` does it in one request:
 
 1. Save the command as `~/.agent37-kit/processes/<name>.sh` (the folder is the `stateDir` option).
 2. Start it with `setsid nohup`, so it outlives the request and gets its own process group (and later stops with all its children). Output goes to `<name>.log`. The process ID and its start time go to `<name>.pid`.
@@ -42,7 +44,7 @@ The live test stops the instance, lets the next exec start it, and checks that t
 Two limits:
 
 - Hooks run as the image's default user. A process started with `user: 'root'` is saved under root's home, which the hook never reads.
-- A template that replaces the base image's entrypoint runs no hooks unless its own entrypoint does (`templates/builder` does; see custom-templates.md).
+- A template that replaces the base image's entrypoint runs no hooks unless its own entrypoint does (`templates/builder` does; see [custom templates](custom-templates.md#the-builder-template-templatesbuilder)).
 
 ## Why not Mastra's process manager
 

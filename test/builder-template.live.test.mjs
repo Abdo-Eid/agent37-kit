@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { Agent37Api, Agent37Instance, deriveFileSecret, packFolder } from '../dist/index.js';
+import { Agent37Api, Agent37Instance, FILE_SERVER_VERSION, deriveFileSecret, packFolder } from '../dist/index.js';
 import { quote } from '../dist/scripts.js';
 
 const master = randomBytes(24).toString('base64url');
@@ -36,7 +36,7 @@ test('the builder template runs the file server, and runner can\'t use it', { sk
 
     box = new Agent37Instance({ id, api, workingDirectory: '/home/node/site', fileApi: 'baked', fileSecret: instanceId => deriveFileSecret(master, instanceId) });
     await t.test('the server is up from boot and takes the secret over HTTPS', async () => {
-      assert.deepEqual(await box.setupFileApi(), { state: 'ready', version: '0.1.0' });
+      assert.deepEqual(await box.setupFileApi(), { state: 'ready', version: FILE_SERVER_VERSION });
       await box.writeFile('index.html', '<h1>baked</h1>');
       assert.equal(await box.readFile('index.html', 'utf8'), '<h1>baked</h1>');
       assert.equal((await box.listProcesses()).length, 0, 'started by the image, not as a kit process');
@@ -48,7 +48,7 @@ test('the builder template runs the file server, and runner can\'t use it', { sk
       assert.match(unsigned.stdout, /kit_unauthorized/);
       const takeover = await asRunner(`curl -s -X PUT --data '{"secret":"${'x'.repeat(40)}"}' http://127.0.0.1:3737/v1/files/secret`);
       assert.match(takeover.stdout, /kit_unclaimed/);
-      assert.deepEqual(await box.fileApiStatus(), { state: 'ready', version: '0.1.0' }, 'the secret is unchanged');
+      assert.deepEqual(await box.fileApiStatus(), { state: 'ready', version: FILE_SERVER_VERSION }, 'the secret is unchanged');
     });
 
     await t.test('nothing listens on the web terminal port', async () => {

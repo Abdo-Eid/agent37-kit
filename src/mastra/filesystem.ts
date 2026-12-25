@@ -8,12 +8,12 @@ import {
   type WalkEntry, type WalkOptions, type WriteOptions,
 } from '@mastra/core/workspace';
 import type { Output } from '../client/api.js';
-import { moveKeepingMode, readFile, resolveTarget, stageThenPublish, type Run } from '../client/files.js';
+import { READ_EXIT, moveKeepingMode, readFile, resolveTarget, stageThenPublish, type Run } from '../client/files.js';
 import { quote } from '../client/shell.js';
 import { Agent37Error } from '../errors.js';
 
-/** Exit codes the scripts use for outcomes that become typed errors. */
-const EXIT = { notFound: 20, isDirectory: 21, exists: 22, notDirectory: 23, notEmpty: 24, stale: 25, destIsDirectory: 26 } as const;
+/** Exit codes the scripts use for outcomes that become typed errors; 20 and 21 are the base's read codes. */
+const EXIT = { ...READ_EXIT, exists: 22, notDirectory: 23, notEmpty: 24, stale: 25, destIsDirectory: 26 } as const;
 
 const DEFAULT_MAX_DEPTH = 100;
 
@@ -400,7 +400,8 @@ export class Agent37Filesystem extends MastraFilesystem {
       const toError = errors[outcome as keyof typeof EXIT];
       if (code === result.exit_code && toError) throw toError();
     }
-    throw new Error(`${operation} ${subject} failed (exit ${result.exit_code}): ${result.stderr.trim().slice(0, 300)}`);
+    throw new Agent37Error(`${operation} ${subject} failed (exit ${result.exit_code}): ${result.stderr.trim().slice(0, 300)}`,
+      /^(read|stat|list|exists|grep|walk)/i.test(operation) ? 'READ_FAILED' : 'WRITE_FAILED', { exitCode: result.exit_code });
   }
 }
 

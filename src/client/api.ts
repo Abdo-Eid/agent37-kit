@@ -1,8 +1,9 @@
-// The Agent37 HTTP API: https://www.agent37.com/docs/agents-api
+// The Agent37 HTTP API: https://www.agent37.com/docs/agents-api/overview.md
 //
-// Two hosts, one key:
-//   api.agent37.com      creates, configures and manages instances and templates (Authorization: Bearer <key>)
-//   sandbox.agent37.app  runs commands on an instance                          (X-Agent37-Key: <key>)
+// Three addresses, one key:
+//   api.agent37.com            creates, configures and manages instances and templates (Authorization: Bearer <key>)
+//   sandbox.agent37.app        runs commands on an instance                          (X-Agent37-Key: <key>)
+//   {id}-{port}.agent37.app    a port of the instance, through Agent37's edge          (X-Agent37-Key: <key>)
 import https from 'node:https';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -66,14 +67,36 @@ export interface InstanceChanges {
   name?: string | null;
   /** Merged into the stored metadata; `null` clears it. */
   metadata?: Record<string, string> | null;
-  /** Set these variables (`null` unsets one). They reach processes on the next start, restart, update or resize, never on a wake. */
+  /**
+   * Set these variables (`null` unsets one). They reach processes on the next
+   * start, restart, update or resize of CPU or memory, never on a wake.
+   */
   env?: Record<string, string | null>;
   auto_sleep?: boolean;
   idle_timeout_seconds?: number;
   auto_wake?: boolean;
   auto_delete_seconds?: number | null;
-  /** Applies within seconds, without a restart. */
+  /** Applies within a minute, without a restart. */
   network?: Network;
+}
+
+/** What `update` answers: the resulting status and image, not the whole instance. */
+export interface UpdateResult {
+  id: string;
+  status: string;
+  template?: string;
+  image_ref?: string;
+  image_digest?: string | null;
+  template_revision?: number | null;
+  [field: string]: unknown;
+}
+
+/** What `resize` answers: the resulting status and resources, not the whole instance. */
+export interface ResizeResult {
+  id: string;
+  status: string;
+  resources?: { cpu: number; memory: number; disk: number };
+  [field: string]: unknown;
 }
 
 /** An instance's managed-services budget, in micros (1,000,000 = $1): https://www.agent37.com/docs/agents-api/budgets.md */
@@ -169,9 +192,11 @@ function codeOf(body: Json): string {
 }
 
 /**
- * A refusal Agent37 sends before doing anything, so the same request can go
- * again: `try_again` (the instance is waking, falling asleep or changing host,
- * or over 48 commands run at once) and a wake that failed or timed out.
+ * A refusal after which the same request can go again: `try_again` (the
+ * instance is waking, falling asleep or changing host, or over 48 commands run
+ * at once) and a wake that failed or timed out. One exception: a template
+ * build whose start was refused is left `failed`, so `buildTemplate` makes a
+ * new build instead of resending.
  */
 function isRefusal(status: number, code: string): boolean {
   if (code === 'try_again') return status === 409 || status === 503;
@@ -236,9 +261,20 @@ function roundTrip(url: string, method: string, headers: Record<string, string>,
   });
 }
 
+/** A template name you create or build: lowercase letters, digits and dashes. */
 function checkName(name: string): void {
-  if (typeof name !== 'string' || !/^[a-z][a-z0-9-]{1,62}(@[\w.-]+)?$/.test(name)) {
+  if (typeof name !== 'string' || !/^[a-z][a-z0-9-]{1,62}$/.test(name)) {
     throw new Agent37Error('Expected a template name (lowercase letters, digits and dashes)', 'INVALID_ARGUMENT');
+  }
+}
+
+/**
+ * Throws unless `ref` can name a template to run: `name`, `name@revision`,
+ * or another workspace's `{workspace_id}/{name}`.
+ */
+export function checkTemplateRef(ref: string): void {
+  if (typeof ref !== 'string' || !/^([\w-]{1,64}\/)?[a-z][a-z0-9-]{1,62}(@[\w.-]{1,64})?$/.test(ref)) {
+    throw new Agent37Error('Expected a template (name, name@revision or workspace/name)', 'INVALID_ARGUMENT');
   }
 }
 
@@ -260,7 +296,8 @@ export class Agent37Api {
    *   returns the same instance. https://www.agent37.com/docs/agents-api/exec.md
    * - A refusal (`isRefusal`), with the waits in RETRY_WAITS_MS.
    */
-  async #request(method: string, path: string, data?: object, signal?: AbortSignal, idempotencyKey?: string): Promise<Answer> {
+  async #request(method: string, path: string, data?: object, signal?: AbortSignal, idempotencyKey?: string,
+    retryRefusals = true): Promise<Answer> {
     const isExec = path.endsWith('/exec');
     const url = `${isExec ? EXEC_HOST : CONTROL_HOST}${path}`;
     // The two hosts take the same key in different headers.
@@ -291,7 +328,7 @@ export class Agent37Api {
       if (answer.status >= 200 && answer.status < 300) return answer;
 
       const code = codeOf(answer.body);
-      if (isRefusal(answer.status, code) && refusals < RETRY_WAITS_MS.length) {
+      if (retryRefusals && isRefusal(answer.status, code) && refusals < RETRY_WAITS_MS.length) {
         await delay(RETRY_WAITS_MS[refusals++]!, undefined, { signal });
         continue;
       }
@@ -350,23 +387,33 @@ export class Agent37Api {
   }
 
   /**
-   * Move to a template's newest image, or to `template` (`name@revision` to
-   * pin or roll back). Resets everything outside the instance's disk
-   * (`mount_path`); processes stop. https://www.agent37.com/docs/agents-api/instances/update.md
+   * Pull the template's image again, or move to `template` (`name@revision`
+   * pins or rolls back). Without `template`, a pinned instance stays on its
+   * pin. A running instance is recreated: everything outside its disk
+   * (`mount_path`) is reset and processes stop. A stopped one stays stopped
+   * and uses the new image when it next starts.
+   * https://www.agent37.com/docs/agents-api/instances/update.md
    */
-  async update(id: string, template?: string): Promise<InstanceInfo> {
+  async update(id: string, template?: string): Promise<UpdateResult> {
     validateId(id);
-    if (template !== undefined) checkName(template);
-    return this.#json<InstanceInfo>('POST', `/instances/${id}/update`, template ? { template } : {});
+    if (template !== undefined) checkTemplateRef(template);
+    const body = await this.#json<UpdateResult>('POST', `/instances/${id}/update`, template ? { template } : {});
+    if (body.id !== id || typeof body.status !== 'string') malformed();
+    return body;
   }
 
   /**
-   * Change CPU, memory (GB) or disk (GB, grow only). The container is
-   * recreated; processes stop. https://www.agent37.com/docs/agents-api/instances/resize.md
+   * Change CPU, memory (GB) or disk (GB, grow only). A CPU or memory change
+   * recreates the container, so processes stop; growing only the disk
+   * normally leaves them running. A move to another host can outlast the
+   * request: it answers with status `updating`.
+   * https://www.agent37.com/docs/agents-api/instances/resize.md
    */
-  async resize(id: string, resources: { cpu?: number; memory?: number; disk?: number }): Promise<InstanceInfo> {
+  async resize(id: string, resources: { cpu?: number; memory?: number; disk?: number }): Promise<ResizeResult> {
     validateId(id);
-    return this.#json<InstanceInfo>('POST', `/instances/${id}/resize`, resources);
+    const body = await this.#json<ResizeResult>('POST', `/instances/${id}/resize`, resources);
+    if (body.id !== id || typeof body.status !== 'string') malformed();
+    return body;
   }
 
   /**
@@ -391,15 +438,18 @@ export class Agent37Api {
   }
 
   /**
-   * Start an instance that sleeps or is stopped, and wait (up to two minutes)
-   * until it runs. `status` is the one a create or lookup just returned.
+   * Start an instance that sleeps or is stopped, and wait until it runs:
+   * `maxSeconds` (default two minutes) at most. `status` is the one a create,
+   * lookup or action just returned. A resize that moves hosts can take minutes
+   * per 10 GB of disk, so `resize` waits longer.
    */
-  async waitUntilRunning(id: string, status: string, signal?: AbortSignal): Promise<void> {
+  async waitUntilRunning(id: string, status: string, signal?: AbortSignal, maxSeconds = 120): Promise<void> {
     const onTheWay = new Set(['provisioning', 'starting', 'waking', 'restarting', 'updating']);
     let state = status === 'sleeping' || status === 'stopped' ? await this.transition(id, 'start') : status;
-    // Look once a second, for two minutes at most.
-    for (let seconds = 0; seconds < 120 && onTheWay.has(state); seconds++) {
-      await delay(1000, undefined, { signal });
+    // Once a second at first, then less often on a long wait.
+    const deadline = Date.now() + maxSeconds * 1000;
+    for (let look = 0; onTheWay.has(state) && Date.now() < deadline; look++) {
+      await delay(look < 60 ? 1000 : 5000, undefined, { signal });
       state = (await this.instance(id)).status;
     }
     if (state !== 'running') throw new Agent37Error(`Agent37 instance ${id} is ${state}`, 'START_FAILED');
@@ -478,7 +528,9 @@ export class Agent37Api {
     // A wake can hold the first byte for a while (Agent37 suggests at least three minutes);
     // after that this is the longest silence allowed.
     const idleMs = request.idleMs ?? 180_000;
-    for (let attempt = 0; ; attempt++) {
+    let drops = 0;
+    let refusals = 0;
+    for (;;) {
       request.signal?.throwIfAborted();
       const answer = await new Promise<import('node:http').IncomingMessage | null>(settle => {
         const req = transport.request(url, { method: request.method, headers, signal: request.signal }, settle);
@@ -488,15 +540,15 @@ export class Agent37Api {
       });
       if (answer === null) {
         request.signal?.throwIfAborted();
-        if (attempt < 2) { await delay(1000, undefined, { signal: request.signal }); continue; }
+        if (drops++ < 2) { await delay(1000, undefined, { signal: request.signal }); continue; }
         throw new Agent37Error(`No answer from port ${port} of instance ${id} (connection failed)`, 'CONNECTION_FAILED');
       }
       const status = answer.statusCode ?? 0;
-      if (status === 503 && attempt < RETRY_WAITS_MS.length) {
+      if (status === 503 && refusals < RETRY_WAITS_MS.length) {
         // The edge refuses with try_again while the instance wakes or moves: read the small body to see.
         const text = await readText(answer, 4096);
         const code = codeOf(parseBody(text));
-        if (isRefusal(status, code)) { await delay(RETRY_WAITS_MS[attempt]!, undefined, { signal: request.signal }); continue; }
+        if (isRefusal(status, code)) { await delay(RETRY_WAITS_MS[refusals++]!, undefined, { signal: request.signal }); continue; }
         const { Readable } = await import('node:stream');
         return { status, headers: answer.headers, body: Readable.from([text]) };
       }
@@ -590,13 +642,14 @@ export class Agent37Api {
 
   /**
    * CPU, memory and disk use, sampled about once a minute on the host, with
-   * the instance's limits. Read from Agent37, not from the instance, so it
-   * doesn't wake a sleeping one. Memory is empty on `vm` and `performance`
-   * instances. https://www.agent37.com/docs/agents-api/metrics.md
+   * the instance's limits: memory is the working set. Read from Agent37, not
+   * from the instance, so it doesn't wake a sleeping one (only disk keeps
+   * reporting while it sleeps). Memory is empty on `vm` and `performance`
+   * instances. `hours` is 1-336. https://www.agent37.com/docs/agents-api/metrics.md
    */
   metrics(id: string, hours = 1, signal?: AbortSignal): Promise<Metrics> {
     validateId(id);
-    return this.#json<Metrics>('GET', `/instances/${id}/metrics?hours=${Math.max(1, Math.floor(hours))}`, undefined, signal);
+    return this.#json<Metrics>('GET', `/instances/${id}/metrics?hours=${Math.min(336, Math.max(1, Math.floor(hours)))}`, undefined, signal);
   }
 
   /** The wallet balance and the workspace's limits. */
@@ -653,17 +706,29 @@ export class Agent37Api {
   }): Promise<TemplateInfo> {
     const { name, context, onLog, signal } = options;
     checkName(name);
-    const build = await this.#json<{ id?: string; upload_url?: string }>('POST', '/template-builds', {
-      name, size_bytes: context.length,
-      ...(options.defaultPort && { default_port: options.defaultPort }),
-      ...(options.description && { description: options.description }),
-    }, signal);
-    if (typeof build.id !== 'string' || typeof build.upload_url !== 'string') malformed();
-    const put = await fetch(build.upload_url, {
-      method: 'PUT', body: new Uint8Array(context), headers: { 'Content-Type': 'application/gzip' }, signal,
-    });
-    if (!put.ok) throw new Agent37Error(`Template upload failed (HTTP ${put.status})`, 'API_ERROR', { status: put.status });
-    await this.#request('POST', `/template-builds/${build.id}/start`, {}, signal);
+    let build: { id: string };
+    for (let attempt = 0; ; attempt++) {
+      const created = await this.#json<{ id?: string; upload_url?: string }>('POST', '/template-builds', {
+        name, size_bytes: context.length,
+        ...(options.defaultPort && { default_port: options.defaultPort }),
+        ...(options.description && { description: options.description }),
+      }, signal);
+      if (typeof created.id !== 'string' || typeof created.upload_url !== 'string') malformed();
+      const put = await fetch(created.upload_url, {
+        method: 'PUT', body: new Uint8Array(context), headers: { 'Content-Type': 'application/gzip' }, signal,
+      });
+      if (!put.ok) throw new Agent37Error(`Template upload failed (HTTP ${put.status})`, 'API_ERROR', { status: put.status });
+      try {
+        await this.#request('POST', `/template-builds/${created.id}/start`, {}, signal, undefined, false);
+        build = { id: created.id };
+        break;
+      } catch (error) {
+        // A start that found no build machine leaves that build `failed`: the retry is a new build.
+        const refused = error instanceof Agent37Error && isRefusal(Number(error.details?.status), String(error.details?.code));
+        if (!refused || attempt >= 2) throw error;
+        await delay(RETRY_WAITS_MS[attempt + 3]!, undefined, { signal });
+      }
+    }
 
     // Polling the finished build is what registers the template.
     let offset = 0;

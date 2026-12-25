@@ -1,6 +1,6 @@
 # Patterns for a builder platform
 
-The other guides cover how each piece works. This one is about running many projects for many users: where state lives, how a new project starts fast, and what Agent37 offers that this repo's code doesn't use yet. The numbers were measured from a server far from Agent37's hosts, so compare them with each other rather than taking them as absolutes.
+The other guides cover how each piece works. This one is about running many projects for many users: where state lives, how a new project starts fast, what forking, snapshots and usage figures give you, and what Agent37 could still add. The numbers were measured from a server far from Agent37's hosts, so compare them with each other rather than taking them as absolutes.
 
 ## Keep the project-to-instance mapping yourself
 
@@ -15,15 +15,15 @@ The pattern: keep one "golden" instance per stack (a Vite + React starter with d
 - A fork copies the source's environment, metadata, auto-delete and sleep settings. Never put one customer's secrets in a golden instance's `env`.
 - A fork is a copy at a moment, not a link: updating the golden instance doesn't change existing projects.
 
-For a versioned, pinned starting point, `POST /v1/instances/{id}/snapshot` ([docs](https://www.agent37.com/docs/agents-api/instances/snapshot.md)) turns an instance's disk into a template revision. That loop is slower than a fork, and see custom-templates.md for building images from a Dockerfile instead.
+For a versioned, pinned starting point, `instance.snapshot(name)` (`POST /v1/instances/{id}/snapshot`, [docs](https://www.agent37.com/docs/agents-api/instances/snapshot.md)) turns an instance's disk into a template revision. That loop is slower than a fork, and see [custom templates](custom-templates.md) for building images from a Dockerfile instead.
 
 ## Let projects sleep on Agent37's timer
 
 A sleeping instance pays only for its disk and doesn't count toward your awake-memory limit. It wakes on the next exec or preview request in about 1.3-3.2 s (up to 7 s seen). The repo creates instances with auto-sleep after 300 s idle, Agent37's minimum.
 
-Let that timer decide. It counts exactly what keeps a project in use: every exec, and bytes moving through any of the instance's URLs, so a preview open in a tab your app can't see keeps it awake, and nothing else does. A silent open connection, a running process, `info()` and the instance's own outbound requests don't count ([auto-sleep docs](https://www.agent37.com/docs/agents-api/instance-auto-sleep.md)). Guessing earlier (`instance.sleep()` "when a turn ends and nobody seems to look") saves a few minutes of a small machine and, when the guess is wrong, makes the next viewer wait for a wake. Call `sleep()` when you know: the user closed the project, signed out, or a nightly job tidies up.
+Let that timer decide. It counts exactly what keeps a project in use: every exec, and bytes moving through any of the instance's URLs, so a preview open in a tab your app can't see keeps it awake, and nothing else does. A silent open connection, a running process, `info()` and the instance's own outbound requests don't count ([auto-sleep docs](https://www.agent37.com/docs/agents-api/instance-auto-sleep.md)). Neither does a job writing to disk: we measured an instance with `idle_timeout_seconds: 300` fall asleep 439 s after the last exec while a loop was still writing every second; the loop froze for the whole nap and resumed on wake. Guessing earlier (`instance.sleep()` "when a turn ends and nobody seems to look") saves a few minutes of a small machine and, when the guess is wrong, makes the next viewer wait for a wake. Call `sleep()` when you know: the user closed the project, signed out, or a nightly job tidies up.
 
-Avoid stopping instances: a stopped instance doesn't wake on a preview request (`503 wake_failed`), and its processes are gone.
+Avoid stopping instances: a stopped instance doesn't wake on a preview request (we measured `502 container_unreachable` on 2026-12-25), and its processes are gone.
 
 ## Which calls each situation needs
 
@@ -60,8 +60,8 @@ A builder's model needs to see what broke. Two common sources:
 
 ## Cost controls
 
-- Leave each instance's managed-services budget at $0 unless the app being built needs Agent37's LLM itself (guides/untrusted-code.md).
-- Per-instance usage: `GET /v1/instances/{id}/usage`. Status changes as webhooks ([docs](https://www.agent37.com/docs/agents-api/webhooks.md)), for example to notice an instance that never sleeps.
+- Leave each instance's managed-services budget at $0 unless the app being built needs Agent37's LLM itself ([untrusted code](untrusted-code.md)).
+- Per-instance managed spend for one month: `instance.usage('YYYY-MM')` (`GET /v1/instances/{id}/usage`). Status changes as webhooks ([docs](https://www.agent37.com/docs/agents-api/webhooks.md)), for example to notice an instance that never sleeps.
 - `auto_delete_seconds` for projects abandoned after a trial.
 
 ## Things Agent37 could add
@@ -71,6 +71,6 @@ Requests that would remove code from this repo, in the order they'd help a build
 1. Streaming exec output, so a long `npm install` can show progress.
 2. `cwd`, `env`, `timeout` and `stdin` on exec, which would replace the supervisor script.
 3. A create option that injects no platform tokens.
-4. The file API on `agent37-base` and custom templates.
+4. The file API on `agent37-base` and custom templates. (Asked in December 2026: Agent37's answer is to build from an agent `-base` image instead, see [what to build FROM](custom-templates.md#what-to-build-from); the kit runs its own small server.)
 5. Revocable preview links.
 6. An option to run the base image without its browser terminal.

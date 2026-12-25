@@ -92,7 +92,7 @@ export function moveKeepingMode(tmp: string): string[] {
   ];
 }
 
-const IS_DIRECTORY = 21;
+const IS_DIRECTORY = READ_EXIT.isDirectory;
 
 /**
  * Create or replace a whole file (any size), and its folders. Writes land
@@ -123,6 +123,8 @@ export async function readFile(run: Run, path: string, signal?: AbortSignal): Pr
   const first = await run([
     `[ -e ${p} ] || exit ${READ_EXIT.notFound}`,
     `[ -d ${p} ] && exit ${READ_EXIT.isDirectory}`,
+    // Checked here: in `head | base64` below, head's failure would be lost.
+    `[ -r ${p} ] || { echo 'Permission denied' >&2; exit 1; }`,
     `size=$(stat -L -c %s -- ${p}) || exit 1`,
     `printf '%s\\n' "$size"`,
     `head -c ${READ_CHUNK_BYTES} -- ${p} | base64 -w0`,

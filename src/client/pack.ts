@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { Agent37Error } from '../errors.js';
 
 const run = promisify(execFile);
 
@@ -15,7 +16,7 @@ const run = promisify(execFile);
  * `.dockerignore` is not applied here.
  */
 export async function packFolder(dir: string): Promise<Buffer> {
-  if (!existsSync(join(dir, 'Dockerfile'))) throw new Error(`${dir} has no Dockerfile at its root`);
+  if (!existsSync(join(dir, 'Dockerfile'))) throw new Agent37Error(`${dir} has no Dockerfile at its root`, 'INVALID_ARGUMENT');
   const { stdout } = await run('tar', ['-czf', '-', '--exclude=.git', '--exclude=node_modules', '-C', dir, '.'],
     { encoding: 'buffer', maxBuffer: 1024 ** 3 });
   return stdout;

@@ -11,10 +11,11 @@
 //                                     wrote to ~/.agent37-kit/file-claim just before
 //   GET /v1/files/content?path=       a file's bytes
 //   PUT /v1/files/content?path=&mode= write a file whole: temp file beside it, length and sha256 checked, renamed
+//                                     (mode: 3 octal digits; an existing file keeps its own)
 //   GET /v1/files/archive?path=&skip= a folder as .tar.gz; a failed archive breaks the connection
 //
 // It is kept as text, like EDIT_SCRIPT: the kit writes it to an instance
-// (fileApi 'install'), and templates/builder/file-server.mjs is a generated
+// (fileApi 'install'), and templates/builder/file-server.cjs is a generated
 // copy for images (fileApi 'baked'). Plain JavaScript for Node 18.15 or newer,
 // built-ins only, and no backticks or dollar-brace in it (it lives in a template literal).
 //
@@ -23,7 +24,7 @@
 // (~/.agent37-kit/file-secret), KIT_FILES_MAX_UPLOAD (bytes, 4 GiB).
 
 /** Bumped when the server changes; the client reads it from `GET /v1/files/kit`. */
-export const FILE_SERVER_VERSION = '0.1.0';
+export const FILE_SERVER_VERSION = '0.2.0';
 
 /** The HTTP protocol version the client and server agree on. */
 export const FILE_SERVER_PROTOCOL = 1;
@@ -47,7 +48,11 @@ const HOST = process.env.KIT_FILES_HOST || '0.0.0.0';
 const ROOT = path.resolve(process.env.KIT_FILES_ROOT || '/');
 const SECRET_FILE = process.env.KIT_FILES_SECRET_FILE || path.join(HOME, '.agent37-kit', 'file-secret');
 const MAX_UPLOAD = Number(process.env.KIT_FILES_MAX_UPLOAD || 4 * 1024 ** 3);
+// A signature is good for 5 minutes, plus a second per 64 KiB of an upload's declared length (an
+// hour at most): Agent37's edge holds an upload until it has all of it, so a big one arrives late.
+// A longer window gives nothing away: the body's sha256 is signed and its length is checked.
 const WINDOW_SECONDS = 300;
+const MAX_WINDOW_SECONDS = 3600;
 // The server's own state (and the secret's folder, if it was moved) and Agent37's boot hooks:
 // never read, written or archived over HTTP.
 const PROTECTED = [path.join(HOME, '.agent37-kit'), path.join(HOME, '.agent37'), path.dirname(SECRET_FILE)];
@@ -99,15 +104,18 @@ function readSecret() {
   return cached.value;
 }
 
-// The claimed hash, once: the claim file is removed when read, so one claim sets one secret.
-async function takeClaim() {
+// The claimed hash. The claim stays until a secret matching it is stored, so a wrong secret
+// (another user guessing, say) can't use it up.
+async function readClaim() {
   let st;
   try { st = await fsp.stat(CLAIM_FILE); } catch { return null; }
-  const claim = (await fsp.readFile(CLAIM_FILE, 'utf8')).trim();
-  await fsp.rm(CLAIM_FILE, { force: true });
-  if (!ownedAndPrivate(st, 0o022) || !/^[0-9a-f]{64}$/.test(claim)) return null;
-  return claim;
+  if (!ownedAndPrivate(st, 0o022)) return null;
+  const claim = (await fsp.readFile(CLAIM_FILE, 'utf8').catch(() => '')).trim();
+  return /^[0-9a-f]{64}$/.test(claim) ? claim : null;
 }
+
+const sha256 = text => crypto.createHash('sha256').update(text).digest('hex');
+const sameHash = (a, b) => crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
 async function writeSecret(secret) {
   const dir = path.dirname(SECRET_FILE);
@@ -131,7 +139,11 @@ function checkSignature(req, secret) {
   const want = Buffer.from(hmac(secret, canonical));
   const got = Buffer.from(m[2]);
   if (want.length !== got.length || !crypto.timingSafeEqual(want, got)) return 'wrong';
-  if (Math.abs(Date.now() / 1000 - ts) > WINDOW_SECONDS) return 'expired';
+  // Only an upload gets longer: there the length is checked against the body, elsewhere nothing checks it.
+  const declared = req.method === 'PUT' ? Number(req.headers['content-length']) || 0 : 0;
+  const window = Math.min(MAX_WINDOW_SECONDS, WINDOW_SECONDS + Math.floor(declared / 65536));
+  const age = Date.now() / 1000 - ts;
+  if (age > window || -age > WINDOW_SECONDS) return 'expired';
   return 'ok';
 }
 
@@ -204,13 +216,17 @@ async function routeSecret(req, res) {
   if (!body || typeof body.secret !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(body.secret)) {
     refuse(400, 'validation_error', 'Send { secret: 32-128 base64url characters }.');
   }
-  const claim = await takeClaim();
-  const hash = crypto.createHash('sha256').update(body.secret).digest('hex');
-  const want = Buffer.from(claim || '0'.repeat(64));
-  if (!claim || !crypto.timingSafeEqual(want, Buffer.from(hash))) {
+  const hash = sha256(body.secret);
+  // The secret already in place: a resend after a lost answer, so answer as the first time.
+  const current = readSecret();
+  if (current && sameHash(sha256(current), hash)) return send(res, 200, { ready: true });
+  const claim = await readClaim();
+  if (!claim || !sameHash(claim, hash)) {
     refuse(403, 'kit_unclaimed', 'Write the sha256 of this secret to the claim file as the default user first.');
   }
+  // Stored first, then the claim removed: a crash in between leaves a claim that the same secret can use again.
   await writeSecret(body.secret);
+  await fsp.rm(CLAIM_FILE, { force: true });
   send(res, 200, { ready: true });
 }
 
@@ -225,7 +241,9 @@ async function routeRead(req, res, url) {
       'content-type': 'application/octet-stream', 'content-length': st.size, 'x-content-type-options': 'nosniff',
       'cache-control': 'no-store', 'kit-mode': (st.mode & 0o7777).toString(8), 'kit-modified': String(st.mtimeMs),
     });
-    await pipeline(handle.createReadStream({ highWaterMark: 1024 * 1024 }), res);
+    // Only the bytes promised in content-length: a file growing meanwhile can't overrun the answer.
+    if (st.size === 0) res.end();
+    else await pipeline(handle.createReadStream({ start: 0, end: st.size - 1, highWaterMark: 1024 * 1024 }), res);
   } finally {
     await handle.close().catch(() => {});
   }
@@ -235,7 +253,8 @@ async function routeWrite(req, res, url) {
   const wantHash = String(req.headers['kit-content-sha256'] || '');
   if (!/^[0-9a-f]{64}$/.test(wantHash)) refuse(400, 'validation_error', 'Kit-Content-SHA256 (hex sha256 of the body) is required.');
   const modeText = url.searchParams.get('mode');
-  if (modeText !== null && !/^[0-7]{3,4}$/.test(modeText)) refuse(400, 'validation_error', 'mode is octal, like 644 or 755.');
+  // Three digits: permission bits only, never setuid, setgid or sticky.
+  if (modeText !== null && !/^[0-7]{3}$/.test(modeText)) refuse(400, 'validation_error', 'mode is 3 octal digits, like 644 or 755.');
   const length = req.headers['content-length'] === undefined ? null : Number(req.headers['content-length']);
   if (length !== null && length > MAX_UPLOAD) refuse(413, 'too_large', 'The file is larger than this server accepts.');
 
@@ -289,10 +308,12 @@ async function routeArchive(req, res, url) {
   const skipParam = url.searchParams.get('skip');
   const skip = (skipParam === null ? 'node_modules,.git' : skipParam).split(',').filter(Boolean);
   const hidden = url.searchParams.get('hidden') !== 'false';
-  const args = ['-czf', '-', '--exclude=.agent37-kit', '--exclude=.agent37', '--exclude=.agent37-*'];
+  const args = ['-czf', '-', '--exclude=.agent37', '--exclude=.agent37-*'];
   for (const name of skip) args.push('--exclude=' + name);
   if (!hidden) args.push('--exclude=.[!.]*');
   const parent = path.dirname(real);
+  // A protected folder inside the archived one by another name (a moved secret file): left out by its path.
+  for (const p of PROTECTED) if (p !== real && inside(p, real)) args.push('--exclude=' + path.relative(parent, p));
   args.push('-C', parent, '--', real === parent ? '.' : path.basename(real));
   res.writeHead(200, {
     'content-type': 'application/gzip', 'cache-control': 'no-store',
@@ -302,12 +323,20 @@ async function routeArchive(req, res, url) {
   const tar = spawn('tar', args, { stdio: ['ignore', 'pipe', 'ignore'] });
   res.on('close', () => { if (tar.exitCode === null) tar.kill('SIGKILL'); });
   tar.stdout.pipe(res, { end: false });
-  await new Promise(done => tar.on('close', code => {
-    // 0, or 1 ("a file changed as we read it", normal in a live project), is a whole archive.
-    // Anything else: break the connection, so a cut archive never looks complete.
-    if (code === 0 || code === 1) res.end(); else res.destroy();
-    done();
-  }));
+  await new Promise(done => {
+    let settled = false;
+    const finish = whole => {
+      if (settled) return;
+      settled = true;
+      // 0, or 1 ("a file changed as we read it", normal in a live project), is a whole archive.
+      // Anything else: break the connection, so a cut archive never looks complete.
+      if (whole) res.end(); else res.destroy();
+      done();
+    };
+    // tar missing or not startable: only this answer fails, not the server.
+    tar.on('error', () => finish(false));
+    tar.on('close', code => finish(code === 0 || code === 1));
+  });
 }
 
 // ---- the server ----

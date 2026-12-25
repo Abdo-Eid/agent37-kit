@@ -32,9 +32,9 @@ Create instances with `template: 'my-builder'`, or pin a revision with `'my-buil
 | FROM | File API `/v1/files` | Boot hooks | Terminal on 7681 | Notes |
 | --- | --- | --- | --- | --- |
 | `ghcr.io/agent37-platform/base:<date>` (the `agent37-base` image) | no | yes, with its entrypoint | yes, with its entrypoint | Node 24, Python 3, git, ripgrep, uv, build tools. Public on GHCR. |
-| the same, with your own entrypoint (`templates/builder`) | no | yes, if your entrypoint runs them | no | What we recommend for a builder. Measured below. |
-| `ghcr.io/agent37-platform/hermes-base:<date>` (and the other agent `-base` images) | per the docs, yes (the gateway on 3737); not verified on a custom build | yes | **yes**, plus more (below) | Much larger: Hermes, Chromium, Playwright. Keep its entrypoint or you lose the gateway. |
-| any other linux/amd64 image (`node:24`, `python:3.14`) | no (we measured `502 container_unreachable`) | no | no | You get exactly what you install. Exec works; see the list below for what this repo's code needs. |
+| the same, with your own entrypoint (`templates/builder`) | the kit's own file server (`fileApi: 'baked'`) | yes, if your entrypoint runs them | no | What we recommend for a builder. Measured below. |
+| `ghcr.io/agent37-platform/hermes-base:<date>` (and the other agent `-base` images) | yes: Agent37's gateway on 3737. This is Agent37's supported way to get their file API on your own template (keep the entrypoint) | yes | **yes**, plus more (below) | Much larger: Hermes, Chromium, Playwright. Agent37 calls the gateway an example used in some templates, not their core offering, and its writes land in place ([gateway#46](https://github.com/agent37-platform/gateway/issues/46)). |
+| any other linux/amd64 image (`node:24`, `python:3.14`) | no (we measured `502 container_unreachable`) | no | no | You get exactly what you install. The main process must stay running, so give it a long-running command or entrypoint (`node:24` by default opens a REPL and exits). Exec works; see the list below for what this repo's code needs. |
 
 ### What your image needs for this repo's code
 
@@ -44,6 +44,7 @@ Agent37's own images have all of it. On an image of your own, check:
 | --- | --- |
 | `exec`, `writeFile`, `readFile`, `Agent37Filesystem` | `sh`, GNU coreutils (`stat -c`, `base64 -w0`, `head -c`, `dd`, `mv -T`), GNU `find` (`-printf`), `gzip` |
 | `editFile` | `node` |
+| `downloadFolder` over exec | `tar` |
 | `Agent37Sandbox.executeCommand` (timeouts, cancel) | `python3` |
 | `startProcess` with a port | `curl`, `hostname -i`, `setsid` |
 | `exec` with `timeoutSeconds` | `timeout` (coreutils) |
@@ -56,12 +57,12 @@ Building on an agent image doesn't remove the terminal; it adds services. The He
 
 | Port | Service | Its own login |
 | --- | --- | --- |
-| 3737 | Agent37 gateway (chat API, file API) | the API key |
+| 3737 | Agent37 gateway (chat API, file API) | none of its own: the edge asks for the API key at `https://{id}.agent37.app`, but a signed link skips it |
 | 7681 | ttyd, a writable bash | none |
 | 8080 | FileBrowser, read and write on the home folder (`--auth.method noauth`) | none |
 | 9119 | Hermes dashboard (relayed from loopback) | none |
 
-For the last three, the edge's signed link or API key is the only gate, so a preview link to any of them hands out that service. If you use an agent image anyway, issue preview links only for your app's ports: `Agent37Instance` takes `allowPorts`, and `Agent37Sandbox` takes `preview: { ports: [5173] }`. For an AI builder whose model runs on your server, an agent image is mostly weight you don't need: build on the base image or plain Node instead, and use Agent37 for the instances, networking, links and sleep.
+A preview link to any of them hands out that service, so if you use an agent image anyway, set `allowPorts` to your app's ports ([link only your app's ports](preview-links.md#link-only-your-apps-ports)). For an AI builder whose model runs on your server, an agent image is mostly weight you don't need: build on the base image or plain Node instead, and use Agent37 for the instances, networking, links and sleep.
 
 ## The builder template (`templates/builder`)
 
@@ -70,7 +71,7 @@ It starts FROM Agent37's base image, keeps tini as process 1, and replaces the e
 - **Terminal:** nothing listens on 7681, so there's no terminal to leak.
 - **File API:** the kit's file server, baked in at `/usr/local/lib/agent37-kit/file-server.cjs` and started by the entrypoint on 3737 before the hooks, with paths kept under `/home/node`. Use the template with `fileApi: 'baked'`. Measured on a cloud build: up from boot, also on an instance that doesn't use it, where `runner` could neither claim it nor write a claim. After `setupFileApi()` it took its secret, and `runner` could neither read the secret, nor call the server unsigned, nor replace the secret.
 - **Boot hook:** works. A server started with `startProcess(..., { restartOnBoot: true })` came back with a new process after a stop and start.
-- **Second user:** `runner` exists, and it gets `Permission denied` on `/proc/1/environ`, so code run as it can't read the platform tokens there. The default `node` user still can. Start it with a clean environment, because `runuser` passes the caller's on (all 25 platform variables, measured): exec as root, then `runuser -u runner -- env -i HOME=/home/runner PATH=/usr/local/bin:/usr/bin:/bin <command>`.
+- **Second user:** `runner` exists, and it gets `Permission denied` on `/proc/1/environ`, so code run as it can't read the platform tokens there. The default `node` user still can. Start it with a clean environment ([the recipe](untrusted-code.md#code-you-dont-trust-at-all)).
 - **Start-up:** the first create from the new template reached `running` in 5.5 s, against 1.5-2 s for `agent37-base`.
 
 ## Nothing under /home/node survives into the instance

@@ -36,7 +36,7 @@ The guides show what can be done and the cheapest way to do it: usage meters, a 
 
 ### Files through exec, written whole (2026-12-23)
 
-- **Decided:** every file operation is a shell command sent through exec, so it works on every image. A write goes to a hidden `.agent37-<uuid>` file beside the target and is renamed over it. It keeps the old file's mode and follows a symlink to its target. An edit sends only the changes and applies them in the instance.
+- **Decided:** by default every file operation is a shell command sent through exec, so it works on every image with the tools it needs (the file API below is the exception). A write goes to a hidden `.agent37-<uuid>` file beside the target and is renamed over it. It keeps the old file's mode and follows a symlink to its target. An edit sends only the changes and applies them in the instance.
 - **Why:** a rename is instant, so a dev server never reads half a file and a failed upload never damages the old one ([files without a file API](guides/files-without-a-file-api.md)).
 - **Cost:** base64 and the exec limits. Writes go in 448 KiB pieces, reads in 360 KiB pieces, and one edit carries at most about 700 KB of changes. The file API below removes most of that where it's set up.
 
@@ -77,13 +77,13 @@ The guides show what can be done and the cheapest way to do it: usage meters, a 
 ### If you show meters: `free` and `df`, not `metrics()` (2026-12-24)
 
 - **Decided:** an app that wants live memory and disk meters adds two lines to the view's exec: `free -b` and `df`. `metrics()` is for history and charts. Most apps can skip meters entirely.
-- **Why:** measured inside an Agent37 container, `free` and `df` report the container's own numbers: the total is the instance's limit, and the page cache doesn't count as used. `metrics()` is sampled once a minute, is empty for an instance's first minutes, reports a different memory figure, and is missing on `vm` and `performance` instances. The kernel's cgroup files (`/sys/fs/cgroup/memory.current`) don't exist in these containers.
+- **Why:** `free` and `df` report the container's own numbers in an exec the view already sends, while `metrics()` is history, sampled about once a minute ([showing an instance](guides/showing-an-instance.md#usage-meters-if-you-want-them-two-more-lines-in-the-same-exec)). `metrics()` exists on `vm` and `performance` instances too; only its memory series is empty there. Agent37's resize docs say it shows the instance's real working set, the number to size against.
 - **Corrects:** an earlier recommendation to use `metrics()` for the meters.
 
 ### Agent37's sleep timer decides (2026-12-24)
 
 - **Decided:** let auto-sleep (300 s idle) put instances to sleep. Call `sleep()` only when you know nobody needs the instance: a closed project, or a nightly tidy-up.
-- **Why:** the timer counts exactly what matters, which is every exec and bytes on any of the instance's URLs, including a preview in a tab the app can't see. A running exec keeps the instance awake (measured: a 420 s command with a 300 s idle timer). A guess that's wrong makes the next viewer wait for a wake.
+- **Why:** the timer counts what keeps a project in use, including a preview in a tab the app can't see, and a wrong guess makes the next viewer wait for a wake ([what counts as activity](guides/platform-patterns.md#let-projects-sleep-on-agent37s-timer)).
 - **Turned down:** `sleep()` after every reply when "nobody seems to look", and tracking the time of the last command (`lastCommandAt`) to skip a state check. The latter saves 0.25 s and is only right while one server process talks to the instance.
 - **See:** "Which calls each situation needs" in [platform patterns](guides/platform-patterns.md): the agent working, a turn starting on a sleeping instance, the user previewing, someone just looking.
 
@@ -96,11 +96,18 @@ The guides show what can be done and the cheapest way to do it: usage meters, a 
 ### Blocked ports (2026-12-24)
 
 - **Decided:** the client never makes a browser link for 3737, 7681, 22022 or 22023, whatever `allowPorts` says.
-- **Why:** 7681 is the base image's writable web terminal, and 22022 and 22023 are platform terminals. 3737 is the instance's own API port, Agent37's gateway on agent images or the kit's file server: `https://{id}.agent37.app` reaches it only with the API key, and a signed link would skip the key ([preview links](guides/preview-links.md)).
+- **Why:** those ports are terminals or the instance's own API, and a signed link opens whatever runs on its port without the API key (confirmed by Agent37, 2026-12-25), so apps should also allow only their own ports ([preview links](guides/preview-links.md#link-only-your-apps-ports)).
+
+## Agent37's security model
+
+### The instance is the boundary (2026-12-25)
+
+- **Decided:** the kit rests on Agent37's model, in which the instance is the security boundary, and treats the second Linux user (`runner`) and the file server's secret as hardening on top ([untrusted code](guides/untrusted-code.md#agent37s-model-the-instance-is-the-boundary)).
+- **Why:** Agent37 doesn't treat users inside an instance as a boundary, but the hardening costs little and stops a confused or hostile app from rewriting the tools that run it.
 
 ## The file API
 
-Exec is slow for big files (measured: writing 5 MB took 30.8 s over exec and 15.5 s over direct HTTP, and reading it took 17.3 s against 5.7 s). Agent37's own file API exists only on agent images, writes in place (a dropped upload truncates the file), and has no lock of its own. Live probes on `agent37-base` showed three things. The edge routes `https://{id}.agent37.app` to whatever listens on port 3737. It checks the API key and doesn't pass it in. It woke a sleeping instance for the request. A 100 MB upload and download each went in one request.
+Exec is slow for big files (measured: writing 5 MB took 30.8 s over exec and 15.5 s over direct HTTP, and reading it took 17.3 s against 5.7 s). Agent37's own file API exists only on agent images, writes in place (readers can see partial sizes mid-write, [gateway#46](https://github.com/agent37-platform/gateway/issues/46)), and has no lock of its own. Live probes on `agent37-base` showed three things. The edge routes `https://{id}.agent37.app` to whatever listens on port 3737 (Agent37's urls page says the bare URL goes to the template's `default_port`, 3737 unless set, and that `agent37-base` has none; our probe on 2026-12-24 reached a server on 3737 there). It checks the API key and doesn't pass it in. It woke a sleeping instance for the request. A 100 MB upload and download each went in one request.
 
 ### Our own small server on 3737 (2026-12-24)
 
@@ -110,21 +117,25 @@ Exec is slow for big files (measured: writing 5 MB took 30.8 s over exec and 15.
   - `baked`: a template copies the program into `/usr/local/lib/agent37-kit/` (the instance's disk is mounted over `/home/node`, which would hide it) and starts it from its entrypoint on every boot.
   - `install`: the kit writes it to `~/.agent37-kit/` and starts it as a process that restarts on boot.
   - Exec stays the fallback everywhere.
-- **Turned down:** running Agent37's gateway, which needs a newer Node, brings an agent SDK and a chat API, and would bring back its license notice.
+- **Turned down:**
+  - Running Agent37's gateway ourselves: it needs a newer Node, brings an agent SDK and a chat API, and would bring back its license notice.
+  - Building FROM an agent `-base` image such as `hermes-base`, Agent37's supported way to get their file API on your own template (2026-12-25): much larger, with services that have no login, and its writes land in place (Agent37 calls gateway#46 valid, low priority) ([what to build FROM](guides/custom-templates.md#what-to-build-from)).
+  - scp/sftp over SSH, which Agent37 supports on every instance (keys through `POST /v1/ssh-keys`), as the default path: it needs SSH key management per backend and an SSH client in the backend, and gives no signed single-request semantics or folder archive over plain HTTPS. It stays the native choice for very large one-off transfers.
+- **Would change if:** Agent37 makes a file API part of its core offering on `agent37-base` and custom templates.
 
-### Signed requests (2026-12-24, delegated default)
+### Signed requests (2026-12-24)
 
 - **Decided:**
   - Each instance has a secret that the backend computes as `HMAC-SHA256(master, instanceId)`, so it never has to be stored. The server keeps it in a file only the default user can read (`~/.agent37-kit/file-secret`, mode 600, in a mode-700 folder).
-  - The backend signs each request with that secret: method, path and query, a timestamp and the body's sha256. The server refuses a signature older than 5 minutes.
+  - The backend signs each request with that secret: method, path and query, a timestamp and the body's sha256. The server accepts a signature up to 5 minutes old, plus one second per 64 KiB of the upload's declared `Content-Length`, at most one hour in all. The extra time is there because the edge holds an upload until it has all of it (a 115 MB upload at the measured ~385 KB/s would otherwise arrive with an expired signature). For an upload this is safe because the body's sha256 is signed and the length is checked.
   - The signature travels in `Authorization`. Measured: the edge passes `Authorization` (and a `Kit-Auth` header) through untouched and strips every `X-Agent37-*` header, as its docs say.
 - **How the secret gets in (2026-12-24, changed twice):** in two halves, and the secret itself never through exec. A second Linux user can read the text of any running exec in `/proc/*/cmdline` (measured), so an exec carrying the secret would show it to `runner` for that moment.
   - One exec, as the default user, writes the secret's sha256 to `~/.agent37-kit/file-claim`. The hash may show in `/proc`; it doesn't reveal the secret. `runner` can't write in that mode-700 folder.
-  - Then the backend sends the secret over HTTPS (`PUT /v1/files/secret`). The server takes it only if its sha256 matches the claim, and removes the claim.
+  - Then the backend sends the secret over HTTPS (`PUT /v1/files/secret`). The server compares it with the claim first; on a match it stores the secret and only then removes the claim. A wrong secret leaves the claim in place, so another user can't use it up, and sending the secret that is already stored answers 200, so a retry after a lost answer succeeds.
   - A fork (which starts with its parent's secret), a snapshot and a new master all go the same way: one claim, one request.
 - **Turned down on the way:** "the first secret wins while there is none". A review found the hole: the builder template starts the server on every instance, also one used with `fileApi: 'off'` or whose setup failed, and `runner` could claim that server and act as the default user. Also turned down: re-keying by signing with the old secret, which the claim makes unnecessary.
-- **Why:** code running as a second user (`runner`, for untrusted app code) can reach `localhost:3737`. It mustn't be able to act as the default user, or the user separation is gone.
-- **Why signing rather than sending the secret on each request:** if the server restarts, such code could take the port for a moment and capture a plain secret from the next request. A captured signature isn't single-use, but it can only repeat that same request, with the same body, within 5 minutes.
+- **Why:** code running as a second user (`runner`, for untrusted app code) can reach `localhost:3737`. It mustn't be able to act as the default user, or the user separation is gone. That separation is hardening on top of Agent37's model, in which the instance is the boundary (above).
+- **Why signing rather than sending the secret on each request:** if the server restarts, such code could take the port for a moment and capture a plain secret from the next request. A captured signature isn't single-use, but it can only repeat that same request, with the same body, while the signature is still accepted (above).
 - **Turned down for now:** one-use signatures (a nonce cache) and a signed proof on every answer, so the client knows the server is ours. A fake server could only mislead the backend about files the app's own code can change anyway.
 - **On a plain base image** app code runs as the default user and can read the secret file. There the file API gives it nothing it doesn't already have.
 
@@ -132,16 +143,16 @@ Exec is slow for big files (measured: writing 5 MB took 30.8 s over exec and 15.
 
 - **Routes:**
   - `GET /v1/files/kit`: identify the server.
-  - `PUT /v1/files/secret`: set the secret, only with a matching claim (above).
+  - `PUT /v1/files/secret`: set the secret, with a matching claim or when it is already the stored one (above).
   - `GET /v1/files/content`: read a file.
   - `PUT /v1/files/content`: write a file to a temp file beside the target, check its length and sha256, keep the mode, follow a symlink, then rename.
   - `GET /v1/files/archive`: a whole folder as `.tar.gz`. A failed archive breaks the connection, so it can never look complete.
 - **Protected:** the server refuses `~/.agent37-kit` (its secret and state) and `~/.agent37` (boot hooks) after resolving symlinks, and leaves them out of archives. A path is resolved down to its deepest existing folder, so a symlink above a folder that doesn't exist yet can't carry a write outside the root. The exec path doesn't have these checks; it writes wherever the default user may.
 - **Measured (2026-12-24):**
-  - Agent37's edge holds an upload until the client has sent all of it, then passes it on fast: a 50 MB upload took 130 s from the client, and the server inside wrote it in about 0.5 s. So a client that drops out never reaches the server. The staging protects against what's left: a failure between the edge and the instance, a full disk, a server restart, and readers during that half second (Agent37's own gateway showed six partial sizes there, reported as agent37-platform/gateway#46).
+  - Agent37's edge holds an upload until the client has sent all of it, so a client that drops out never reaches the server; the staging protects against what's left ([files without a file API](guides/files-without-a-file-api.md#when-files-outgrow-exec-the-kits-file-server)).
   - On `agent37-base` with `install`: a 20 MB round trip in one request each way, the mode and symlinks kept, a cut upload left the old file and no temp file (thanks to the edge, see above; the unit tests cut the body at the server itself), unsigned, wrongly signed and protected requests were refused, a folder download held the project without the kit's state, a sleeping instance woke for a read (6.6 s), and the server came back after a restart.
   - On a cloud-built `templates/builder` with `baked`: the server was up from boot and took its secret, and `runner` could neither read the secret, call the server unsigned, nor replace the secret.
-- **Client:** `writeFile` and `readFile` use HTTP once the server answered; `downloadFolder` is new. One signed probe per instance object decides. On a 401, a 502 or "not ready", that one operation uses exec and the probe runs again a minute later.
+- **Client:** `writeFile` and `readFile` use HTTP once the server answered; `downloadFolder` is new. One signed probe per instance object decides, shared by the calls that need it at once. On a 401, a 502, "not ready" or a read cut off midway, that one operation uses exec and the probe runs again a minute later. A path outside the server's root (`/home/node` in `templates/builder`) also goes through exec, and the server stays in use.
 - **Edits stay on exec:** an edit is one small request already.
 
 ### Limits live in the tools, not the prompt (2026-12-24)
@@ -149,9 +160,9 @@ Exec is slow for big files (measured: writing 5 MB took 30.8 s over exec and 15.
 - **Decided:** the model never needs to know Agent37's limits. A tool that would hit one handles it. The example `shell` tool runs every command from a file (so a long command has no size limit) with its output going to files on the instance. Short output comes back whole. For long output the model gets its start and end, plus the file's path and size, so it can read the rest with `sed -n` or `rg`. When something does fail, the error says the next step in one sentence. Tool descriptions say what the tool is for, not its limits.
 - **Why:** every word in a prompt costs on every turn, and a model forgets a rule it rarely needs. An error at the moment it matters is read.
 
-## Delegated defaults
+## Defaults you can change
 
-The user asked for these to be decided for them. Change them freely:
+Chosen as defaults; change them freely:
 
 - signed requests without a nonce or proof (above);
 - the file API off by default, baked into our own template;
@@ -175,6 +186,8 @@ The user asked for these to be decided for them. Change them freely:
 | The Mastra filesystem on the file API | When the Mastra adapter is used with big files |
 | Shared file API state across server processes (like `urlStore`) | A platform that builds an instance object per request |
 | The same path rules (protected folders, a root) on the exec path | If untrusted code runs as the default user's neighbour and the backend writes paths the model chose through exec |
+| Path checks that hold against a racing symlink (check the opened file, write through the opened folder) | If `runner` can write in a folder the backend reads or writes through the file server; the exec path has the same gap (row above) |
+
 ## Asks for Agent37
 
 Requests that would remove code here, in [platform patterns](guides/platform-patterns.md#things-agent37-could-add).
