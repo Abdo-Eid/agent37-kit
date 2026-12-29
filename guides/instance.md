@@ -23,12 +23,12 @@ console.log(out.exit_code, out.stdout);
 
 A sleeping instance wakes and a stopped one starts first. A dropped connection or a refused request is handled so the command runs exactly once. A failing command is a normal result, not an error. More in [limits and retries](limits-and-retries.md).
 
-For a model's shell tool, where a command may never end, run it as a job instead (`runJobScript` in `client/jobs.ts`): it moves to the background after a wait, or as soon as it opens a port ([jobs](processes-hooks-and-sleep.md#commands-that-dont-end-jobs)).
+For a model's shell tool, where a command may never end, run it as a job instead (`runJobScript` in `client/jobs.ts`): it moves to the background after a wait, and says when it ended but left a server running ([jobs](processes-hooks-and-sleep.md#commands-that-dont-end-jobs)).
 
 ## Files
 
 ```ts
-await box.writeFile('src/App.jsx', code);                                  // lands whole, any size
+await box.writeFile('src/App.jsx', code);                                  // lands whole, any size; 'created' or 'replaced'
 await box.editFile('src/App.jsx', [{ oldText: 'Hello', newText: 'Hi' }]);  // only the change travels
 const text = await box.readFile('package.json', 'utf8');
 await box.writeFiles([{ path: 'a.txt', content: 'a' }, { path: 'b.txt', content: 'b' }]);   // six at a time

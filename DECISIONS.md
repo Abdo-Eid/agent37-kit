@@ -264,12 +264,34 @@ The client (the `FileServer` class in `client/file-api.ts`):
 
 - **Decided:** `client/jobs.ts` runs every command detached, with its output in files and its exit code saved when it ends; the exec only waits for it. The example `shell` tool uses it.
 - **Foreground:** the tool waits up to 60 s. Still running then, the answer comes back anyway, with the job's id, its log files and how to stop it, and the command keeps going.
-- **Servers:** as soon as the command's processes listen on a port, the answer comes back. `npm run dev` without `&` returned in 1.9 s (measured).
+- **Servers:** an open port doesn't end the wait (changed 2026-12-27, below).
+- **Left running:** a command can end while a server it started with `&` goes on. The report says so (`leftRunning`) with its ports, and the job's files stay while it runs, because it still writes its output there.
 - **Background:** `background: true` answers right after the start. Only the agent decides this: there is no button for the user.
 - **Afterwards:** each later command's exec also asks about the jobs still in the background, so one that ended is reported with the next answer ("finished with exit code 0"), at no extra round trip.
 - **Why:** the same two patterns coding agents already use: a command the agent sends to the background with a log file, and a long foreground command that turns into a background one instead of stalling. Before this, a forgotten `&` held the turn for 10 minutes and then the server was killed, and a remembered `&` lost its log unless the model redirected it.
 - **Replaces:** the tool's 10-minute `timeout` kill.
 - **Turned down:** a user button to move a running command to the background.
+
+### An open port doesn't end a command's wait (2026-12-27)
+
+- **Decided:** jobs no longer hand back when a port opens; `returnOnPort` is gone. A command goes to the background only when the agent asks (`background: true`) or after the 60 s wait.
+- **Why:** an app builder's agent often starts a server and tests it in one command, `npm run dev & sleep 3; curl …`. Handing back when the port opened cut off the curl: in one app-builder build this happened in 4 of 4 such commands. Each time the agent ran its tests again, and a test that adds data could then run twice.
+- **Your own code that starts a server** (a "start again" button) uses `startServerScript` with `port`: it waits until the server's own processes listen there, or exits with the end of its log (`START_SERVER_EXIT`). That was the hand-off's only other use, and it belongs with the server finder whose `command` and `cwd` it starts again.
+- **The price:** a plain `npm run dev` without `background: true` now waits the full minute before it moves to the background (with the hand-off it came back in 1.9 s, measured). The answer then tells the agent to use `background: true` next time.
+- **Turned down:** keeping the hand-off as an option that is off by default. One unused switch was enough to bring the cut-off back to a model's tool. Also turned down: keeping it on and guessing whether the command still has work after the server, which puts a guess on top of the shortcut instead of removing it.
+
+### The example edit tool makes one change per call (2026-12-29)
+
+- **Decided:** the example `edit_file` takes `path`, `old_text` and `new_text`. For several changes the model sends several calls at once; changes to one file wait in line and are made in the order sent.
+- **Why:** a small model often breaks the JSON of a list of objects that hold code. In an app builder running Claude Haiku 5.5, 5 of 13 real calls with a list arrived broken. Replaying two moments from those chats gave 12 broken of 12 calls with the list (from 2 replies) and 0 of 22 with one change per call (from 5 replies). A small test, but all in one direction.
+- **The price:** several changes to one file are no longer all or nothing. If one fails, the others are saved and the model gets an error for that one.
+- **Commands wait for earlier changes:** `shell` and `start_server` first wait for the file changes sent before them, failed ones included. Tools sent together run at the same time, so a check like `npx tsc` could read the files from before the edits and pass on old code. On a real sandbox without the wait, a command sent with one edit missed it 3 of 6 times, and with three edits 6 of 6 times.
+- **`instance.editFile` keeps its list:** code that calls it doesn't write JSON by hand, and gains from all or nothing in one request.
+
+### `writeFile` says whether the file is new (2026-12-27)
+
+- **Decided:** `writeFile` answers `'created'` or `'replaced'`, over exec (checked just before the move) and over the file server (201 or 200).
+- **Why:** it creates missing folders without a word, so a mistyped folder looked like success. "created" where the model meant to change a file shows it the path was wrong. OpenCode's write tool does the same.
 
 ## Defaults you can change
 

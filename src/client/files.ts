@@ -98,19 +98,27 @@ const IS_DIRECTORY = READ_EXIT.isDirectory;
  * Create or replace a whole file (any size), and its folders. Writes land
  * whole: a reader sees the old file or the new one, never half of one.
  * Through a symlink it replaces what the link points to, and an existing
- * file keeps its mode (a new one gets 644).
+ * file keeps its mode (a new one gets 644). Says whether the file is new:
+ * for a model, "created" where it meant to change a file is a sign of a
+ * mistyped path.
  */
-export async function writeFile(run: Run, path: string, content: string | Buffer, signal?: AbortSignal): Promise<void> {
+export async function writeFile(run: Run, path: string, content: string | Buffer, signal?: AbortSignal): Promise<'created' | 'replaced'> {
   const p = quote(path);
   const bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
   const result = await stageThenPublish(run, path, bytes, {
     guard: `{ if [ -d ${p} ]; then exit ${IS_DIRECTORY}; fi; }`,
-    publish: tmp => `{ ${[...resolveTarget(p, IS_DIRECTORY), ...moveKeepingMode(tmp)].join('\n')}\n}`,
+    // `had` is asked just before the move: after it, the file always exists.
+    publish: tmp => `{ ${[
+      ...resolveTarget(p, IS_DIRECTORY),
+      `had=created; if [ -e "$t" ]; then had=replaced; fi`,
+      ...moveKeepingMode(tmp),
+    ].join('\n')} && echo "$had"\n}`,
   }, signal);
   if (result.exit_code === IS_DIRECTORY) throw new Agent37Error(`${path} is a folder, not a file. Nothing was written.`, 'IS_DIRECTORY');
   if (result.exit_code !== 0) {
     throw new Agent37Error(`Could not write ${path}: ${result.stderr.trim().slice(0, 300) || `exit ${result.exit_code}`}`, 'WRITE_FAILED');
   }
+  return result.stdout.trim() === 'replaced' ? 'replaced' : 'created';
 }
 
 /**

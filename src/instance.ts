@@ -71,7 +71,8 @@ export interface DownloadOptions {
  */
 export interface FileTransport {
   read(path: string, signal?: AbortSignal): Promise<Buffer | undefined>;
-  write(path: string, content: Buffer, signal?: AbortSignal): Promise<boolean>;
+  /** Whether the file was new, or `false` for "use exec this time". */
+  write(path: string, content: Buffer, signal?: AbortSignal): Promise<'created' | 'replaced' | false>;
   archive(dir: string, options: DownloadOptions): Promise<Readable | undefined>;
   /** Run by `create()` and `fork()` once the instance runs. A failure there leaves exec in charge. */
   setup?(signal?: AbortSignal): Promise<unknown>;
@@ -391,12 +392,13 @@ export class Agent37Instance {
   /**
    * Create or replace a whole file of any size, and its folders. It lands
    * whole: readers see the old file or the new one. Through a symlink it
-   * replaces the target; an existing file keeps its mode.
+   * replaces the target; an existing file keeps its mode. Says whether the
+   * file is new.
    */
-  async writeFile(path: string, content: string | Buffer, signal?: AbortSignal): Promise<void> {
+  async writeFile(path: string, content: string | Buffer, signal?: AbortSignal): Promise<'created' | 'replaced'> {
     const target = this.resolve(path);
-    if (this.files && await this.files.write(target, Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8'), signal)) return;
-    return writeFile(this.#run, target, content, signal);
+    const done = this.files && await this.files.write(target, Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8'), signal);
+    return done || writeFile(this.#run, target, content, signal);
   }
 
   /**
@@ -472,7 +474,7 @@ export class Agent37Instance {
   /** Write many files, six at a time. Each exec is a round trip, so this is several times faster than one by one. */
   async writeFiles(files: Array<{ path: string; content: string | Buffer }>, signal?: AbortSignal): Promise<void> {
     const resolved = files.map(f => ({ path: this.resolve(f.path), content: f.content }));
-    await eachLimited(resolved, WRITE_CONCURRENCY, file => this.writeFile(file.path, file.content, signal));
+    await eachLimited(resolved, WRITE_CONCURRENCY, async file => { await this.writeFile(file.path, file.content, signal); });
   }
 
   /**

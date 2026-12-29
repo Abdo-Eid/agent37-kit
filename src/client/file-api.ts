@@ -146,9 +146,11 @@ export class FileApiClient {
     return content;
   }
 
-  async write(path: string, content: Buffer, signal?: AbortSignal): Promise<{ path: string; size: number; mode: string; modified: number }> {
+  /** `created`: the server answered 201, so the file is new (200 means it replaced one). */
+  async write(path: string, content: Buffer, signal?: AbortSignal): Promise<{ path: string; size: number; mode: string; modified: number; created: boolean }> {
     const answer = await this.#send('PUT', `/v1/files/content?path=${encodeURIComponent(path)}`, { body: content, signal });
-    return this.#json(answer, `write ${path}`);
+    const body = await this.#json<{ path: string; size: number; mode: string; modified: number }>(answer, `write ${path}`);
+    return { ...body, created: answer.status === 201 };
   }
 
   /** A folder as a streamed `.tar.gz`. A cut archive ends with an error, never as a clean end. */
@@ -265,12 +267,11 @@ export class FileServer implements FileTransport {
     }
   }
 
-  async write(path: string, content: Buffer, signal?: AbortSignal): Promise<boolean> {
+  async write(path: string, content: Buffer, signal?: AbortSignal): Promise<'created' | 'replaced' | false> {
     const client = await this.#ready(signal);
     if (!client) return false;
     try {
-      await client.write(path, content, signal);
-      return true;
+      return (await client.write(path, content, signal)).created ? 'created' : 'replaced';
     } catch (error) {
       this.#failed(error);
       return false;

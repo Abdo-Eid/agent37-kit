@@ -127,8 +127,9 @@ test('the file server takes its secret once, then serves signed reads and whole 
   await box.writeFile(remote, '<h1>Hello</h1>');
   assert.equal(readFileSync(file, 'utf8'), '<h1>Hello</h1>');
   assert.equal(await box.readFile(remote, 'utf8'), '<h1>Hello</h1>');
+  assert.equal(await box.writeFile(remote, '<h1>Hello</h1>'), 'replaced', 'the server answered 200');
   const big = Buffer.alloc(3 * 1024 * 1024, 7);
-  await box.writeFile(server.remote('big.bin'), big);
+  assert.equal(await box.writeFile(server.remote('big.bin'), big), 'created', 'the server answered 201');
   assert.ok((await box.readFile(server.remote('big.bin'))).equals(big), '3 MB round trip in one request each way');
   await assert.rejects(box.readFile(server.remote('nope.txt')), { code: 'NOT_FOUND' });
 

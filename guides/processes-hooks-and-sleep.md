@@ -33,18 +33,21 @@ A model doesn't always know whether a command will finish. `npm install` ends; `
 - Every command starts detached, with its output in files and its exit code saved when it ends. The exec only waits for it.
 - If it ends within the wait (60 s in the example tool), the answer is its output and exit code, as usual.
 - If it's still running then, the answer comes back anyway and the command keeps going.
-- If its processes start listening on a port while it waits, the answer comes back at once: that's a server.
 - `background: true` (`waitSeconds: 0`) answers right after the start.
+- If the command ends but something it started with `&` goes on (`npm run dev & sleep 3; curl …`), the report says so (`leftRunning`), with the ports it listens on.
 
-What the model reads after running `cd app && npm run dev` without `&` (the id and pid vary):
+An open port doesn't end the wait. A model often starts a server and tests it in one command, and the answer has to carry the test's output. When your own code starts a server, such as a "start again" button, use `startServerScript` with a `port` instead (below).
+
+What the model reads after running `cd app && npm run dev & sleep 3; curl -s localhost:5501/api/health` (the output, id and pid vary):
 
 ```text
-It started a server on port 5501, so it goes on in the background (job 2b7e5f9a-…). Its output so far is above;
-all of it goes to ~/.cache/agent37-kit/jobs/2b7e5f9a-….out and its errors to ~/.cache/agent37-kit/jobs/2b7e5f9a-….err.
+{"ok":true}
+The command ended, but something it started still runs in the background (it listens on port 5501).
+Its output goes to ~/.cache/agent37-kit/jobs/2b7e5f9a-….out and its errors to ~/.cache/agent37-kit/jobs/2b7e5f9a-….err.
 Stop it with: kill -- -70
 ```
 
-Each job runs in a process group of its own, so `kill -- -<pid>` stops it and everything it started. A later command's exec can also ask about jobs still in the background (`alsoReport`), so one that ended is reported with the next answer at no extra round trip. Old job files are cleaned up: finished jobs older than a day, and all but the 20 newest. A job still running keeps its files.
+Each job runs in a process group of its own, so `kill -- -<pid>` stops it and everything it started, also what it left running. A later command's exec can also ask about jobs still in the background (`alsoReport`), so one that ended is reported with the next answer at no extra round trip. Old job files are cleaned up: finished jobs older than a day, and all but the 20 newest. A job still running, or one that left something running, keeps its files: that program still writes its output there.
 
 Jobs and the two ways above work together. A server started as a job is found by `listServers()` like any other, and its log is already in a file.
 
@@ -64,7 +67,12 @@ The timer counts only traffic, so a ten-minute build left running in the backgro
 ## Plain `&`: what to know
 
 - **Send the output to a file: `> dev.log 2>&1 &`.** Through a raw `box.exec`, this is required: without it, the exec waits for the server's output to close, which means until the server ends. Through a job (above), the output is already in the job's files and kept while it runs.
-- **A fresh boot ends them.** Nothing starts them again. Compare `bootId` with the one you saw before: a new one means the instance booted fresh. Then start them again yourself with `startServerScript`, or tell the user or the model.
+- **A fresh boot ends them.** Nothing starts them again. Compare `bootId` with the one you saw before: a new one means the instance booted fresh. Then start them again yourself, or tell the user or the model. `startServerScript` takes the `command` and `cwd` a server reported; with its `port` it waits until the server listens there, or exits with the end of its log:
+
+  ```ts
+  const out = await box.exec(startServerScript({ command: server.command!, cwd: server.cwd!, log: '/home/node/.logs/web.log', port: 5173 }));
+  // exit 0: listening, stdout is its pid. START_SERVER_EXIT.stopped or .notListening: stderr says why, with the log's end.
+  ```
 - **Listen on `0.0.0.0`.** A server on `127.0.0.1` (Vite's default without `--host`) comes back with `reachable: false`: a preview link can't show it.
 - **Some details aren't recorded.** Variables set inline (`PORT=3001 npm run dev`) aren't in the command line. npm rewrites its own as one string and can drop the `--` before the script's flags (`npm start`, `npm run`, and `npx`, which shows as `npm exec`); the parser puts it back. What npm drops entirely can't come back: `npm --prefix app run dev` loses its `--prefix app`, so `cd app && npm run dev` is the form that can be started again.
 - **Still running?** A server started by a command that hasn't returned yet (`npm run dev & sleep 8; curl …`) is listed with `inRunningCommand: true` and no command, until that command returns.
@@ -114,4 +122,4 @@ Mastra's sandbox contract has an optional process manager (`sandbox.processes`),
   - npm's command line read `npm run dev --port 5203` for `npm run dev -- --port 5203` (and in another run kept the `--`), `npm start --port 5403` for `npm start -- --port 5403`, `npm exec srv --port 5405` for `npx srv --port 5405`, and `npm run dev -- --port 5404` for `npm --prefix app run dev -- --port 5404`. Started again from what `listServers` found, with the `--` put back, the server came back on the same port.
   - `box.exec('cd app && npm run dev > dev.log 2>&1 &')` returned in 0.5 s; the same without the redirect hadn't returned after 20 s.
   - Through sleep and wake, `bootId`, each server's pid and `startedAt` stayed the same. After `restart()`, `bootId` was new and the servers were gone.
-- **Jobs on `agent37-base` (2026-12-25):** `npm run dev` without `&` came back in 1.9 s, as soon as its port opened, with the server still answering. `echo start; sleep 6; echo end` with a 3 s wait came back as running with `start`, and was reported finished with exit code 0 and both lines afterwards. `kill -- -<pid>` stopped a job's server; the job then reported as gone. `pkill -f` in a job didn't kill the job itself.
+- **Jobs on `agent37-base` (2026-12-25):** with the port hand-off jobs had then (removed 2026-12-27), `npm run dev` without `&` came back in 1.9 s, as soon as its port opened, with the server still answering. `echo start; sleep 6; echo end` with a 3 s wait came back as running with `start`, and was reported finished with exit code 0 and both lines afterwards. `kill -- -<pid>` stopped a job's server; the job then reported as gone. `pkill -f` in a job didn't kill the job itself.

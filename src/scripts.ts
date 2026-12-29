@@ -29,7 +29,8 @@ export {
 } from './client/jobs.js';
 // The native way to find servers: what listens, whatever started it (client/servers.ts).
 export {
-  listServersScript, parseServerList, startServerScript, stopServerScript, type ListeningServer, type ServerList,
+  START_SERVER_EXIT, listServersScript, parseServerList, startServerScript, stopServerScript,
+  type ListServersOptions, type ListeningServer, type ServerList, type StartServerOptions,
 } from './client/servers.js';
 /** Quote a value so `sh` takes it literally; unset Agent37's own variables. */
 export { PLATFORM_ENV_PREFIXES, STRIP_PLATFORM_ENV, quote } from './client/shell.js';

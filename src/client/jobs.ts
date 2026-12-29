@@ -5,9 +5,15 @@
 //
 //   - foreground: wait up to `waitSeconds`; still running then, the answer
 //     comes back anyway and the command keeps going;
-//   - a server: as soon as the command's processes listen on a port, the
-//     answer comes back ("started a server on port 5173");
 //   - background: `waitSeconds: 0` answers right after the start.
+//
+// An open port doesn't end the wait: in a model's `npm run dev & sleep 3;
+// curl …` that would cut off the curl. Your own code that starts nothing but
+// a server uses `startServerScript` (servers.ts), which waits for its port.
+//
+// A command can end while something it started with "&" goes on. The report
+// says so (`leftRunning`), and the job's files stay, because the program that
+// goes on still writes its output there.
 //
 // Measured on agent37-base (2026-12-25): an exec returns as soon as nothing
 // holds its output open, so a detached command with its output in files lets
@@ -30,8 +36,6 @@ export interface RunJobOptions {
   cwd: string;
   /** How long to wait for it to end: 0 starts it in the background. Default 60. */
   waitSeconds?: number;
-  /** Hand back as soon as the command listens on a port, without waiting longer. Default true. */
-  returnOnPort?: boolean;
   /** Bytes of each output stream to return; longer output comes back as its start and end. Default 20000. */
   maxOutput?: number;
   /** Also report these earlier jobs (finished, running or gone), in the same exec. */
@@ -52,9 +56,11 @@ export interface JobReport {
   exitCode?: number;
   /** The process group the job runs in: `kill -- -<pid>` stops it and everything it started. */
   pid?: number;
-  /** Why the answer came back while it runs: `waited` out the time, a `port` opened, or `background` from the start. */
-  handedOff?: 'waited' | 'port' | 'background';
-  /** Ports the job's processes listen on. */
+  /** Why the answer came back while it runs: `waited` out the time, or `background` from the start. */
+  handedOff?: 'waited' | 'background';
+  /** The command ended, but something it started (`npm run dev &`) still runs. `pid` stops that too. */
+  leftRunning: boolean;
+  /** Ports the job's processes listen on, also those left running. */
   ports: number[];
   /** Its output so far: whole when short, otherwise its start and end joined by a "…" line. */
   stdout: string;
@@ -79,6 +85,8 @@ function dirExpr(dir: string): string {
 
 // Shell helpers shared by both scripts. `part` prints a file whole as base64,
 // or its start and end; `ports` lists the ports a process group listens on;
+// `left` says whether a finished job's group still has a process (the group
+// outlives the command that started it; dash refuses `kill -0 --`, so `-s 0`);
 // `report` prints one job's line.
 function helpers(dir: string, maxOutput: number): string {
   const half = Math.floor(maxOutput / 2);
@@ -88,12 +96,13 @@ ports() { g=$1; ss -ltnpH 2>/dev/null | while read -r _ _ _ local _ users; do
   pid=$(printf '%s' "$users" | sed -n 's/.*pid=\\([0-9]*\\).*/\\1/p'); [ -n "$pid" ] || continue
   s=$(cat "/proc/$pid/stat" 2>/dev/null) || continue; set -- \${s##*) }; [ "$3" = "$g" ] && printf '%s,' "\${local##*:}"
 done; }
+left() { g=$(cat "$1.pid" 2>/dev/null); [ -n "$g" ] && kill -s 0 -- "-$g" 2>/dev/null; }
 report() {
-  O="$J/$1"; P=$(cat "$O.pid" 2>/dev/null); C=; state=gone
-  if [ -e "$O.code" ]; then state=finished; C=$(cat "$O.code"); elif [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then state=running; fi
-  pp=; [ "$state" = running ] && pp=$(ports "$P")
-  printf 'job\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$1" "$state" "$C" "$P" "$2" "$pp" \\
-    "$(wc -c < "$O.out" 2>/dev/null || echo 0)" "$(wc -c < "$O.err" 2>/dev/null || echo 0)" "$(part "$O.out")" "$(part "$O.err")" "$O.out" "$O.err"
+  O="$J/$1"; P=$(cat "$O.pid" 2>/dev/null); C=; state=gone; more=
+  if [ -e "$O.code" ]; then state=finished; C=$(cat "$O.code"); left "$O" && more=1; elif [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then state=running; fi
+  pp=; if [ "$state" = running ] || [ -n "$more" ]; then pp=$(ports "$P"); fi
+  printf 'job\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$1" "$state" "$C" "$P" "$2" "$pp" \\
+    "$(wc -c < "$O.out" 2>/dev/null || echo 0)" "$(wc -c < "$O.err" 2>/dev/null || echo 0)" "$(part "$O.out")" "$(part "$O.err")" "$O.out" "$O.err" "$more"
 }`;
 }
 
@@ -101,9 +110,10 @@ report() {
  * The shell that starts a job and waits for it as `options` say, printing one
  * `job` line for it (and for each of `alsoReport`). Parse with `parseJobReports`.
  * Old files go: finished jobs older than a day, and all but the 20 newest finished.
+ * Not those of a job that left something running: its log is still being written.
  */
 export function runJobScript(options: RunJobOptions): string {
-  const { id, command, cwd, waitSeconds = 60, returnOnPort = true, maxOutput = 20_000, alsoReport = [], dir = DEFAULT_JOBS_DIR } = options;
+  const { id, command, cwd, waitSeconds = 60, maxOutput = 20_000, alsoReport = [], dir = DEFAULT_JOBS_DIR } = options;
   checkId(id);
   alsoReport.forEach(checkId);
   if (typeof command !== 'string' || !command.trim()) throw new Agent37Error('Expected a command', 'INVALID_ARGUMENT');
@@ -112,8 +122,8 @@ export function runJobScript(options: RunJobOptions): string {
   }
   const encoded = Buffer.from(`${command}\n`, 'utf8').toString('base64');
   return `${helpers(dir, maxOutput)}
-for c in $(ls -t "$J"/*.code 2>/dev/null | tail -n +21); do rm -f "\${c%.code}".*; done
-find "$J" -name '*.code' -mmin +1440 2>/dev/null | while read -r c; do rm -f "\${c%.code}".*; done
+for c in $(ls -t "$J"/*.code 2>/dev/null | tail -n +21); do left "\${c%.code}" || rm -f "\${c%.code}".*; done
+find "$J" -name '*.code' -mmin +1440 2>/dev/null | while read -r c; do left "\${c%.code}" || rm -f "\${c%.code}".*; done
 O="$J/${id}"
 printf %s '${encoded}' | base64 -d > "$O.sh" || exit 1
 cd ${quote(cwd)} || exit 1
@@ -123,12 +133,12 @@ $D nohup sh -c 'sh "$0.sh"; c=$?; echo $c > "$0.code.new" && mv -f "$0.code.new"
 P=$!; echo "$P" > "$O.pid"
 why=background
 if [ ${waitSeconds} -gt 0 ]; then
-  why=waited; end=$(( $(date +%s) + ${waitSeconds} )); i=0
-  while [ ! -e "$O.code" ] && [ "$(date +%s)" -lt "$end" ]; do
-    sleep 0.2; i=$((i + 1))
-    ${returnOnPort ? `[ $((i % 5)) -eq 0 ] && [ -n "$(ports "$P")" ] && { why=port; break; }` : ':'}
-  done
+  why=waited; end=$(( $(date +%s) + ${waitSeconds} ))
+  while [ ! -e "$O.code" ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.2; done
 fi
+# The exit code is there a moment before the job's own shell is gone. Wait for that, or
+# every command would look as if it left something running.
+[ -e "$O.code" ] && wait "$P" 2>/dev/null
 report ${quote(id)} "$why"
 ${alsoReport.map(other => `report ${quote(other)} ''`).join('\n')}
 true`;
@@ -150,16 +160,16 @@ export function parseJobReports(stdout: string): JobReport[] {
   for (const line of stdout.split('\n')) {
     const f = line.split('\t');
     if (f[0] !== 'job' || f.length < 13) continue;
-    const [, id, state, code, pid, why, ports, outBytes, errBytes, out, err, outFile, errFile] = f;
+    const [, id, state, code, pid, why, ports, outBytes, errBytes, out, err, outFile, errFile, more] = f;
     const report: JobReport = {
-      id: id!, state: state as JobReport['state'],
+      id: id!, state: state as JobReport['state'], leftRunning: more === '1',
       ports: (ports ?? '').split(',').filter(Boolean).map(Number),
       stdout: text(out), stderr: text(err), stdoutBytes: Number(outBytes) || 0, stderrBytes: Number(errBytes) || 0,
       stdoutFile: outFile!, stderrFile: errFile!,
     };
     if (code !== '' && code !== undefined) report.exitCode = Number(code);
     if (pid) report.pid = Number(pid);
-    if (state === 'running' && (why === 'waited' || why === 'port' || why === 'background')) report.handedOff = why;
+    if (state === 'running' && (why === 'waited' || why === 'background')) report.handedOff = why;
     reports.push(report);
   }
   return reports;

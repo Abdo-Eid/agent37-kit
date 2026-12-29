@@ -49,10 +49,15 @@ export interface ListeningServer {
   /** The top process's folder. */
   cwd?: string;
   /**
-   * Where the listening process writes its output: a file, `/dev/null` or a
-   * pipe. A file that was deleted ends in " (deleted)": its output is lost.
+   * Where the top process writes its output and its errors: a file, `/dev/null`
+   * or a pipe. (The top process, not the listener: under `concurrently` the
+   * listener writes into a pipe.) A file that was deleted ends in " (deleted)":
+   * its output is lost.
    */
   output?: string;
+  errors?: string;
+  /** With `logLines`: the end of what it printed, output then errors, when those are files. */
+  log?: string;
   /** When the listening process started, epoch seconds. A new value means it was restarted. */
   startedAt?: number;
 }
@@ -67,9 +72,32 @@ export interface ServerList {
   servers: ListeningServer[];
 }
 
+export interface ListServersOptions {
+  /**
+   * The folder where the job runner keeps its files (client/jobs.ts), absolute.
+   * A server started by a job that is still running, like a foreground
+   * `npm run dev` still inside its wait, sits under the job's own `sh`
+   * processes; their command lines name this folder, so the climb stops below
+   * them, at `npm run dev`.
+   */
+  jobsDir?: string;
+  /** Also send the last this many lines of each server's output and errors (20 KB each at most). */
+  logLines?: number;
+}
+
 /** The shell for one look at every listening server. Parse with `parseServerList`. */
-export function listServersScript(): string {
+export function listServersScript(options: ListServersOptions = {}): string {
+  const { jobsDir, logLines = 0 } = options;
+  if (jobsDir !== undefined && (!jobsDir.startsWith('/') || !/^[\w./-]+$/.test(jobsDir))) {
+    throw new Agent37Error('jobsDir must be an absolute plain path', 'INVALID_ARGUMENT');
+  }
+  if (!Number.isInteger(logLines) || logLines < 0) throw new Agent37Error('logLines must be 0 or more', 'INVALID_ARGUMENT');
+  // A job's own processes: their command line names the jobs folder.
+  const isJob = jobsDir ? `tr '\\0' ' ' < "/proc/$up/cmdline" 2>/dev/null | grep -qF ${quote(`${jobsDir.replace(/\/$/, '')}/`)} && break` : ':';
+  // The end of a file the top process writes to (not a pipe or a terminal: reading those would wait).
+  const tail = logLines ? `t() { [ -f "$1" ] && tail -n ${logLines} "$1" 2>/dev/null | tail -c 20000; }` : 't() { :; }';
   return `command -v ss > /dev/null || { echo "This image has no ss (iproute2), which is needed to list the servers." >&2; exit 1; }
+${tail}
 printf 'boot\\t%s\\t%s\\t%s\\n' "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" "$(sed -n 's/^btime //p' /proc/stat)" "$(getconf CLK_TCK 2>/dev/null || echo 100)"
 b64() { printf %s "$1" | base64 -w0; }
 ss -ltnpH 2>/dev/null | while read -r _ _ _ local _ users; do
@@ -83,14 +111,16 @@ ss -ltnpH 2>/dev/null | while read -r _ _ _ local _ users; do
   if [ "$sid" != 1 ]; then
     while s=$(cat "/proc/$top/stat" 2>/dev/null); do
       set -- \${s##*) }; up=$2; [ "$up" -gt 1 ] 2>/dev/null || break
+      ${isJob}
       u=$(cat "/proc/$up/stat" 2>/dev/null) || break; c=\${u#*(}; c=\${c%%)*}
       [ "$c" = agent37-init ] && { busy=1; break; }
       top=$up
     done
   fi
-  printf 'port\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$port" "$addr" "$pid" "$top" "$start" \\
-    "$(b64 "$(readlink "/proc/$top/cwd" 2>/dev/null)")" "$(b64 "$(readlink "/proc/$pid/fd/1" 2>/dev/null)")" \\
-    "$(base64 -w0 < "/proc/$top/cmdline" 2>/dev/null)" "$busy"
+  printf 'port\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$port" "$addr" "$pid" "$top" "$start" \\
+    "$(b64 "$(readlink "/proc/$top/cwd" 2>/dev/null)")" "$(b64 "$(readlink "/proc/$top/fd/1" 2>/dev/null)")" \\
+    "$(base64 -w0 < "/proc/$top/cmdline" 2>/dev/null)" "$busy" "$(b64 "$(readlink "/proc/$top/fd/2" 2>/dev/null)")" \\
+    "$( { t "/proc/$top/fd/1"; [ "$(readlink "/proc/$top/fd/2")" = "$(readlink "/proc/$top/fd/1")" ] || t "/proc/$top/fd/2"; } | base64 -w0)"
 done`;
 }
 
@@ -130,7 +160,7 @@ export function parseServerList(stdout: string): ServerList {
       continue;
     }
     if (fields[0] !== 'port') continue;
-    const [, port, address = '', pid, top, start, cwd, output, command, busy] = fields;
+    const [, port, address = '', pid, top, start, cwd, output, command, busy, errors, log] = fields;
     const server: ListeningServer = {
       port: Number(port), address, reachable: !/^(127\.|\[::1\]|::1$|localhost)/.test(address),
     };
@@ -144,6 +174,8 @@ export function parseServerList(stdout: string): ServerList {
         server.topPid = Number(top);
         server.command = commandOf(fromBase64(command));
         server.cwd = fromBase64(cwd) || undefined;
+        server.errors = fromBase64(errors) || undefined;
+        if (log) server.log = fromBase64(log);
       }
     }
     if (!Number.isInteger(server.port)) continue;
@@ -184,20 +216,69 @@ done
 kill -KILL $alive 2>/dev/null; exit 0`;
 }
 
+/** How `startServerScript` exits when it was given a port and the server didn't come up. */
+export const START_SERVER_EXIT = {
+  /** It ended before it listened. stderr has the end of its log. */
+  stopped: 4,
+  /** It still runs, but didn't listen within the wait. stderr has the end of its log. */
+  notListening: 5,
+} as const;
+
+export interface StartServerOptions {
+  /** The command, as a `ListeningServer` reported it. */
+  command: string[];
+  /** Absolute folder it starts in. */
+  cwd: string;
+  /** File for its output and errors, so they can be read after it stops. */
+  log: string;
+  /** Wait until the server listens on this port, or fail with the end of its log. */
+  port?: number;
+  /** How long to wait for the port. Default 60. */
+  waitSeconds?: number;
+}
+
 /**
- * The shell that starts a command again in the background, detached from the
- * exec, with its output in `log` (so it can be read after it stops). Use the
- * `command` and `cwd` a `ListeningServer` reported. Prints the new process ID.
+ * The shell that starts a server again, detached from the exec, with its
+ * output in `log`. Use the `command` and `cwd` a `ListeningServer` reported.
+ * Prints the new process ID. With `port`, it waits until the server listens
+ * there (its own processes, not another program on that port), and otherwise
+ * exits with a `START_SERVER_EXIT` code. This is for your own code, such as a
+ * "start again" button; a model's commands go through jobs (jobs.ts), where an
+ * open port doesn't end the wait.
  */
-export function startServerScript(options: { command: string[]; cwd: string; log: string }): string {
-  const { command, cwd, log } = options;
+export function startServerScript(options: StartServerOptions): string {
+  const { command, cwd, log, port, waitSeconds = 60 } = options;
   if (!Array.isArray(command) || !command.length) throw new Agent37Error('Expected a command', 'INVALID_ARGUMENT');
+  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+    throw new Agent37Error('Expected a port from 1 to 65535', 'INVALID_ARGUMENT');
+  }
+  if (!Number.isInteger(waitSeconds) || waitSeconds < 1 || waitSeconds > 600) {
+    throw new Agent37Error('waitSeconds must be an integer from 1 to 600', 'INVALID_ARGUMENT');
+  }
   const detach = 'if command -v setsid > /dev/null; then D=setsid; else D=; fi';
   // One argument with spaces in it is a rewritten title (npm's `npm run dev`): the shell splits it again.
   const argv = command.length === 1 && /\s/.test(command[0]!) ? ['sh', '-c', command[0]!] : command;
-  return `cd ${quote(cwd)} || exit 1
+  const start = `cd ${quote(cwd)} || exit 1
 ${detach}
 mkdir -p -- "$(dirname -- ${quote(log)})"
 $D nohup ${argv.map(quote).join(' ')} > ${quote(log)} 2>&1 < /dev/null &
-echo $!`;
+P=$!; echo $P`;
+  if (port === undefined) return start;
+  // With setsid the server's processes share the group $P, so only they count; without it, any listener.
+  const tail = `tail -n 30 ${quote(log)} >&2`;
+  return `${start}
+up() { ss -ltnpH "sport = :${port}" 2>/dev/null | while read -r _ _ _ _ _ users; do
+  [ -z "$D" ] && { echo y; break; }
+  pid=$(printf '%s' "$users" | sed -n 's/.*pid=\\([0-9]*\\).*/\\1/p'); [ -n "$pid" ] || continue
+  s=$(cat "/proc/$pid/stat" 2>/dev/null) || continue; set -- \${s##*) }; [ "$3" = "$P" ] && { echo y; break; }
+done; }
+# Not \`kill -0\`: an ended child the shell hasn't reaped yet is a zombie, which kill still finds.
+alive() { s=$(cat "/proc/$P/stat" 2>/dev/null) || return 1; set -- \${s##*) }; [ "$1" != Z ]; }
+end=$(( $(date +%s) + ${waitSeconds} ))
+while :; do
+  [ -n "$(up)" ] && exit 0
+  alive || { echo "It stopped before it listened on port ${port}. The end of its log:" >&2; ${tail}; exit ${START_SERVER_EXIT.stopped}; }
+  [ "$(date +%s)" -ge "$end" ] && { echo "It still runs, but didn't listen on port ${port} within ${waitSeconds} s. The end of its log:" >&2; ${tail}; exit ${START_SERVER_EXIT.notListening}; }
+  sleep 0.5
+done`;
 }
